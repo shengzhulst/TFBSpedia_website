@@ -156,6 +156,122 @@ def load_database_stats(species):
     _database_stats_cache[species] = stats
     return stats
 
+# --------------------------------------------------------------------------
+# Joint TF x cell line x assay filtering
+#
+# The legacy tables cannot express "this TF, in this cell line": TFBS_name has
+# no cell column and TFBS_cell_or_tissue has no TF column, so selecting both
+# only ever meant "a region this TF binds somewhere" AND "a region seen in this
+# cell line for some TF" -- which returns regions where the TF was never
+# observed in that cell line at all.  tf_evidence carries TF, cell and assay on
+# one row, so the conditions can be required together.
+# --------------------------------------------------------------------------
+
+# tf_evidence.evidence: 'b' is a site measured by ChIP-seq, 'p' one predicted
+# from a motif in open chromatin -- the two options the TFBS type filter offers.
+EVIDENCE_FOR_TFBS_TYPE = {'chip': 'b', 'predicted': 'p'}
+
+
+def joint_region_ids_sql(tf_names=None, cell_line=None, tfbs_type='all'):
+    """
+    Build a subquery selecting region IDs that satisfy every supplied filter on
+    the same piece of evidence, plus its parameters.
+
+    Names resolve through the dictionaries and their alias tables: the legacy
+    tables use labels the v2 dictionaries sometimes carry only as an alias.
+    Returns (None, None) when there is nothing to filter on.
+    """
+    conditions, params = [], []
+
+    if tf_names:
+        placeholders = ','.join(['%s'] * len(tf_names))
+        conditions.append(
+            'e."tf_id" IN ('
+            '  SELECT "tf_id" FROM "tf_dictionary" WHERE "tf_symbol" IN (' + placeholders + ')'
+            '  UNION'
+            '  SELECT "tf_id" FROM "tf_alias"'
+            '  WHERE upper("raw_name") IN (' + placeholders + ') AND "tf_id" IS NOT NULL)'
+        )
+        params += list(tf_names) + [name.upper() for name in tf_names]
+
+    if cell_line:
+        conditions.append(
+            'e."cell_id" IN ('
+            '  SELECT "cell_id" FROM "cell_dictionary" WHERE "cell_label" = %s'
+            '  UNION'
+            '  SELECT "cell_id" FROM "cell_alias"'
+            '  WHERE upper("raw_cell") = upper(%s) AND "cell_id" IS NOT NULL)'
+        )
+        params += [cell_line, cell_line]
+
+    evidence = EVIDENCE_FOR_TFBS_TYPE.get(tfbs_type)
+    if evidence:
+        conditions.append('e."evidence" = %s')
+        params.append(evidence)
+
+    if not conditions:
+        return None, None
+
+    sql = ('SELECT DISTINCT e."region_id" AS "ID" FROM "tf_evidence" e WHERE '
+           + ' AND '.join(conditions))
+    return sql, params
+
+
+def joint_search(db_alias, tf_names=None, cell_line=None, tfbs_type='all',
+                 locations=None, chromosome=None, request=None, no_pagination=False):
+    """
+    Run a search whose filters must all hold together; returns (rows, count).
+
+    Used whenever a cell line is selected.  Without one the older TFBS_name path
+    is equivalent and better optimised for very large TFs, so it stays in place.
+    """
+    ids_sql, ids_params = joint_region_ids_sql(tf_names, cell_line, tfbs_type)
+    if ids_sql is None:
+        return [], 0
+
+    where = ['p."ID" IN (' + ids_sql + ')']
+    where_params = list(ids_params)
+
+    if chromosome:
+        where.append('p."seqnames" = %s')
+        where_params.append(chromosome)
+
+    if locations:
+        branches = []
+        for chrom, start, end in locations:
+            if start is None or end is None:
+                branches.append('p."seqnames" = %s')
+                where_params.append(chrom)
+            else:
+                branches.append('(p."seqnames" = %s AND p."start" >= %s AND p."end" <= %s)')
+                where_params += [chrom, start, end]
+        where.append('(' + ' OR '.join(branches) + ')')
+
+    clause = ' AND '.join(where)
+
+    with connections[db_alias].cursor() as cursor:
+        cursor.execute('SELECT count(*) FROM "TFBS_position" p WHERE ' + clause,
+                       where_params)
+        total = cursor.fetchone()[0]
+
+        sql = ('SELECT p."ID", p."seqnames", p."start", p."end" '
+               'FROM "TFBS_position" p WHERE ' + clause + ' ORDER BY p."ID"')
+        params = list(where_params)
+        if not no_pagination:
+            source = getattr(request, 'query_params', None)
+            if source is None:
+                source = request.GET if request is not None else {}
+            offset = int(source.get('start', 0) or 0)
+            limit = int(source.get('length', 25) or 25)
+            sql += ' OFFSET %s LIMIT %s'
+            params += [offset, limit]
+        cursor.execute(sql, params)
+        columns = [col[0] for col in cursor.description]
+        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+    return rows, total
+
+
 def _get_name_condition_and_params(tf_name, tfbs_type):
     """Return (condition_sql_fragment, params_list) for TFBS_name filtering."""
     if tfbs_type == 'chip':
@@ -326,6 +442,21 @@ def _locations_ids_sql(locations):
     return f'SELECT "ID" FROM "TFBS_position" WHERE {" OR ".join(branches)}', params
 
 
+def _restrict_ids_to_locations(ids_sql, ids_params, locations):
+    """Narrow a region-ID subquery to the given genomic intervals."""
+    branches, params = [], list(ids_params)
+    for chrom, start, end in locations:
+        if start is None or end is None:
+            branches.append('q."seqnames" = %s')
+            params.append(chrom)
+        else:
+            branches.append('(q."seqnames" = %s AND q."start" >= %s AND q."end" <= %s)')
+            params += [chrom, start, end]
+    sql = ('SELECT q."ID" FROM "TFBS_position" q WHERE q."ID" IN (' + ids_sql + ') '
+           'AND (' + ' OR '.join(branches) + ')')
+    return sql, params
+
+
 def _download_rows_sql(chromosome=None):
     """SQL returning the CSV columns for one chunk of "TFBS_position" IDs."""
     # The score tables are joined here instead of being looked up afterwards:
@@ -429,20 +560,22 @@ def download_results(request):
 
     db_alias = 'human' if species == 'human' else 'mouse'
 
-    allowed_ids = None
     if cell_line:
-        allowed_ids = load_cell_line_ids(species, cell_line)
-        if not allowed_ids:
-            return _empty_download_csv('search_results.csv')
-
-    if is_genomic_location(query):
+        # Cell line selected: the TF, the cell line and the assay all have to
+        # hold on the same evidence row, which only tf_evidence can express.
+        locations = [parse_genomic_location(query)] if is_genomic_location(query) else None
+        ids_sql, ids_params = joint_region_ids_sql(
+            None if locations else [query], cell_line, tfbs_type)
+        if locations:
+            ids_sql, ids_params = _restrict_ids_to_locations(ids_sql, ids_params, locations)
+    elif is_genomic_location(query):
         ids_sql, ids_params = _locations_ids_sql([parse_genomic_location(query)])
     else:
         ids_sql, ids_params = _tf_name_ids_sql([query], tfbs_type)
 
     return _stream_download_csv(
         db_alias, ids_sql, ids_params, 'search_results.csv',
-        chromosome=chromosome, allowed_ids=allowed_ids,
+        chromosome=chromosome,
     )
 
 def gather_tfbs_names(pk, species='human'):
@@ -986,14 +1119,12 @@ def parse_genomic_location(query):
         return query, None, None
 
 def search_by_location(db_alias, chromosome, start, end, request, no_pagination=False, cell_line=None):
-    # Resolve allowed IDs from per-cell-line CSV file when filter is active
-    allowed_ids = None
     if cell_line:
-        species = 'human' if db_alias == 'human' else 'mouse'
-        allowed_ids = load_cell_line_ids(species, cell_line)
-        # If no IDs match, return early — no results possible
-        if not allowed_ids:
-            return [], 0
+        return joint_search(db_alias, cell_line=cell_line,
+                            locations=[(chromosome, start, end)],
+                            request=request, no_pagination=no_pagination)
+
+    allowed_ids = None
 
     try:
         with connections[db_alias].cursor() as cursor:
@@ -1116,14 +1247,15 @@ def search_by_location(db_alias, chromosome, start, end, request, no_pagination=
         raise
 
 def search_by_tf_name(db_alias, tf_name, request, no_pagination=False, cell_line=None, tfbs_type='all'):
-    species = 'human' if db_alias == 'human' else 'mouse'
-
-    # Resolve allowed IDs from CSV cache when cell_line filter is active
-    allowed_ids = None
+    # With a cell line selected the filters have to hold together, which only
+    # tf_evidence can express.  Without one this function's own path is
+    # equivalent and faster, so it is kept.
     if cell_line:
-        allowed_ids = load_cell_line_ids(species, cell_line)
-        if not allowed_ids:
-            return [], 0
+        return joint_search(db_alias, tf_names=[tf_name], cell_line=cell_line,
+                            tfbs_type=tfbs_type, request=request,
+                            no_pagination=no_pagination)
+
+    allowed_ids = None
 
     name_cond, name_params = _get_name_condition_and_params(tf_name, tfbs_type)
 
@@ -1234,14 +1366,12 @@ def batch_search_by_tf_name(db_alias, tf_names, request=None, no_pagination=Fals
     if not tf_names:
         return [], 0
 
-    species = 'human' if db_alias == 'human' else 'mouse'
-
-    # Resolve allowed IDs when cell_line filter is active
-    allowed_ids = None
     if cell_line:
-        allowed_ids = load_cell_line_ids(species, cell_line)
-        if not allowed_ids:
-            return [], 0
+        return joint_search(db_alias, tf_names=tf_names, cell_line=cell_line,
+                            tfbs_type=tfbs_type, request=request,
+                            no_pagination=no_pagination)
+
+    allowed_ids = None
 
     placeholders = ','.join(['%s'] * len(tf_names))
     # Build the IN-based condition for multiple TF names
@@ -1350,13 +1480,11 @@ def batch_search_by_location(db_alias, locations, request=None, no_pagination=Fa
     if not locations:
         return [], 0
 
-    # Resolve allowed IDs when cell_line filter is active
-    allowed_ids = None
     if cell_line:
-        species = 'human' if db_alias == 'human' else 'mouse'
-        allowed_ids = load_cell_line_ids(species, cell_line)
-        if not allowed_ids:
-            return [], 0
+        return joint_search(db_alias, cell_line=cell_line, locations=locations,
+                            request=request, no_pagination=no_pagination)
+
+    allowed_ids = None
 
     print(locations)
     try:
@@ -1811,26 +1939,27 @@ def download_batch_results(request):
         # ID-ordered scan, with regions matched twice emitted once.
         sources, source_params = [], []
         if tf_names:
-            sql, params = _tf_name_ids_sql(tf_names, tfbs_type)
+            if cell_line:
+                sql, params = joint_region_ids_sql(tf_names, cell_line, tfbs_type)
+            else:
+                sql, params = _tf_name_ids_sql(tf_names, tfbs_type)
             sources.append(sql)
             source_params += params
         if locations:
-            sql, params = _locations_ids_sql(locations)
+            if cell_line:
+                sql, params = joint_region_ids_sql(None, cell_line, tfbs_type)
+                sql, params = _restrict_ids_to_locations(sql, params, locations)
+            else:
+                sql, params = _locations_ids_sql(locations)
             sources.append(sql)
             source_params += params
 
         if not sources:
             return HttpResponse("No batch search data available", status=400)
 
-        allowed_ids = None
-        if cell_line:
-            allowed_ids = load_cell_line_ids(species, cell_line)
-            if not allowed_ids:
-                return _empty_download_csv('batch_search_results.csv')
-
         return _stream_download_csv(
             db_alias, '\nUNION\n'.join(sources), source_params,
-            'batch_search_results.csv', allowed_ids=allowed_ids,
+            'batch_search_results.csv',
         )
 
     except Exception as e:
@@ -1878,33 +2007,42 @@ def get_all_tf_names(request):
             'error': str(e)
         }, status=500)
 
+# Placeholder cell labels, which name no actual sample.
+PLACEHOLDER_CELL_LABELS = ('UNKNOWN', 'MULTIPLE')
+
+# Module-level cache: species -> [cell label, ...]
+_cell_tissue_cache = {}
+
+
 def get_all_cell_tissues(request):
     """
-    Return all unique cell/tissue types from the pre-built CSV files.
+    Return the cell lines and tissues that can actually be searched.
+
+    Sourced from cell_dictionary rather than the legacy cell_tissue column,
+    because the cell-line filter resolves names through that dictionary.  The
+    legacy column carries labels the dictionary never had (mouse "ES" against
+    its "EMBRYONIC STEM CELLS", for one), and offering those would put options
+    in the menu that can only ever return nothing.
     """
-    species = request.GET.get('species', 'human')
-    csv_path = f"staticfiles/documents/cell_tissue_unique_{species}.csv"
+    species = 'mouse' if request.GET.get('species') == 'mouse' else 'human'
 
-    try:
-        cell_tissues = []
-        if os.path.exists(csv_path):
-            with open(csv_path, 'r', encoding='utf-8') as f:
-                reader = csv.DictReader(f)
-                for row in reader:
-                    name = row.get('cell_tissue', '').strip()
-                    if name:
-                        cell_tissues.append(name)
+    if species not in _cell_tissue_cache:
+        db_alias = species
+        placeholders = ','.join(['%s'] * len(PLACEHOLDER_CELL_LABELS))
+        with connections[db_alias].cursor() as cursor:
+            cursor.execute(f"""
+                SELECT DISTINCT "cell_label"
+                FROM "cell_dictionary"
+                WHERE "cell_label" IS NOT NULL
+                  AND "cell_label" NOT IN ({placeholders})
+                ORDER BY "cell_label"
+            """, list(PLACEHOLDER_CELL_LABELS))
+            _cell_tissue_cache[species] = [row[0] for row in cursor.fetchall()]
 
-        return JsonResponse({
-            'success': True,
-            'cell_tissues': cell_tissues
-        })
-
-    except Exception as e:
-        return JsonResponse({
-            'success': False,
-            'error': str(e)
-        }, status=500)
+    return JsonResponse({
+        'success': True,
+        'cell_tissues': _cell_tissue_cache[species],
+    })
 
 def get_proportion_info(tfbs_names, predicted_tfbs, cell_tissue_info, species='human'):
     """

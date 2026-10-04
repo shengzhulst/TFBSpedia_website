@@ -141,74 +141,74 @@
    "value": 2354474
   }
  ],
- "generated": "2026-09-06",
+ "generated": "2026-10-04",
  "species": "mouse",
  "top_cell_tissues_by_regions": [
   {
-   "label": "EMBRYONIC",
-   "value": 2139236
+   "label": "LIVER",
+   "value": 1104100
   },
   {
-   "label": "BONE",
-   "value": 1265766
-  },
-  {
-   "label": "BMDM",
+   "label": "BMDM BONE MARROW-DERIVED MACROPHAGES",
    "value": 1010825
   },
   {
-   "label": "ES",
-   "value": 715258
+   "label": "BONE MARROW-DERIVED MACROPHAGES",
+   "value": 792224
   },
   {
-   "label": "MAMMARY",
-   "value": 612127
+   "label": "ES CELL-DERIVED EMBRYOID BODIES EBS",
+   "value": 686433
   },
   {
-   "label": "E14TG2A",
-   "value": 514772
+   "label": "EMBRYONIC STEM CELLS",
+   "value": 681610
   },
   {
-   "label": "BROWN",
-   "value": 512659
+   "label": "EMBRYONIC FIBROBLASTS",
+   "value": 637715
   },
   {
-   "label": "PRIMARY",
-   "value": 487843
+   "label": "ES-E14TG2a",
+   "value": 492763
   },
   {
    "label": "C2C12",
    "value": 464840
   },
   {
-   "label": "EPIBLAST",
-   "value": 432474
+   "label": "BONE MARROW-DERIVED MESENCHYMAL STEM CELLS",
+   "value": 454146
   },
   {
-   "label": "CORTICAL",
-   "value": 398488
+   "label": "EPIBLAST STEM CELLS",
+   "value": 426689
   },
   {
-   "label": "INDUCED",
-   "value": 395476
+   "label": "BROWN PREADIPOCYTES",
+   "value": 405750
   },
   {
-   "label": "CD4",
-   "value": 369625
+   "label": "INDUCED PLURIPOTENT STEM CELLS",
+   "value": 390217
+  },
+  {
+   "label": "MAMMARY GLAND",
+   "value": 380060
+  },
+  {
+   "label": "CORTICAL NEURONS",
+   "value": 361915
   },
   {
    "label": "3T3-L1",
    "value": 342765
-  },
-  {
-   "label": "MEL",
-   "value": 334531
   }
  ],
  "top_tfs_by_regions": [
   {
    "label": "POU5F1",
-   "value": 863175
+   "value": 863987
   },
   {
    "label": "SOX2",
@@ -224,7 +224,7 @@
   },
   {
    "label": "NR3C1",
-   "value": 461085
+   "value": 461527
   },
   {
    "label": "CEBPA",
@@ -248,7 +248,7 @@
   },
   {
    "label": "HOXA13",
-   "value": 321146
+   "value": 321662
   },
   {
    "label": "KLF4",
@@ -264,15 +264,15 @@
   },
   {
    "label": "TCF12",
-   "value": 280848
+   "value": 283611
   }
  ],
  "totals": {
   "assays": 2,
-  "cell_tissues": 390,
+  "cell_tissues": 555,
   "regions": 14114095,
   "sources": 2,
-  "tfs": 638,
+  "tfs": 573,
   "unnamed_regions": 0
  }
 }

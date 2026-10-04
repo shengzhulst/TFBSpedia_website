@@ -48,6 +48,10 @@ REQUIRED = OrderedDict([
                                     'site_start_off', 'site_end_off']),
     ('tf_dictionary',              ['tf_id', 'tf_symbol']),
     ('cell_dictionary',            ['cell_id', 'cell_label']),
+    # The cell-line filter resolves names through these before hitting
+    # tf_evidence; without them every cell-line search returns nothing.
+    ('tf_alias',                   ['raw_name', 'tf_id']),
+    ('cell_alias',                 ['raw_cell', 'cell_id']),
     # Region detail page: each annotation is a link table joined to its own table.
     ('TFBS_to_enhancer',           ['ID', 'enhancer_ID']),
     ('Enhancer_GB',                ['enhancer_ID', 'seqnames', 'start', 'end']),
@@ -181,6 +185,69 @@ def check_evidence_codes(cursor, report):
                     f'labels only {sorted(REQUIRED_EVIDENCE_CODES)}')
     else:
         report.ok(f'evidence codes {sorted(found)} all map to a label')
+
+
+def check_name_resolution(cursor, report):
+    """
+    Every TF and cell line the site offers must resolve to a dictionary id.
+
+    The joint cell-line filter looks names up in tf_dictionary / cell_dictionary
+    (falling back to their alias tables).  A name that resolves to nothing
+    returns an empty result set rather than an error, so an incomplete
+    dictionary would look like "no data" instead of a broken build.
+    """
+    print('  name resolution')
+
+    cursor.execute("""
+        SELECT count(*) FROM (SELECT DISTINCT "tfbs" FROM "tfbs_name_counts"
+                              WHERE "tfbs" <> 'UNKNOWN') n
+        WHERE NOT EXISTS (SELECT 1 FROM "tf_dictionary" d WHERE d."tf_symbol" = n."tfbs")
+          AND NOT EXISTS (SELECT 1 FROM "tf_alias" a
+                          WHERE upper(a."raw_name") = upper(n."tfbs") AND a."tf_id" IS NOT NULL)
+    """)
+    unresolved = cursor.fetchone()[0]
+    if unresolved:
+        report.fail(f'{unresolved} searchable TF name(s) resolve to no tf_id')
+    else:
+        report.ok('every TF name in tfbs_name_counts resolves')
+
+    # The menu is built from cell_dictionary, so every entry must resolve.
+    cursor.execute("""
+        SELECT count(*) FROM "cell_dictionary" c
+        WHERE c."cell_label" NOT IN ('UNKNOWN', 'MULTIPLE')
+          AND NOT EXISTS (SELECT 1 FROM "tf_evidence" e WHERE e."cell_id" = c."cell_id")
+    """)
+    empty = cursor.fetchone()[0]
+    if empty:
+        report.warn(f'{empty} cell line(s) in the menu have no tf_evidence rows '
+                    f'-- selecting them returns nothing')
+    else:
+        report.ok('every cell line offered has evidence behind it')
+
+    # The v2 mouse dump shipped TFBS_cell_or_tissue labels truncated at the
+    # first space ("BONE" for "BMDM BONE MARROW-DERIVED MACROPHAGES"), which
+    # made them unresolvable and put the table at odds with tf_evidence.
+    # Catch a recurrence rather than let it look like missing data.
+    cursor.execute("""
+        SELECT count(*) FROM (
+            SELECT DISTINCT "cell_tissue" FROM "TFBS_cell_or_tissue"
+            WHERE "cell_tissue" IS NOT NULL) t
+        WHERE NOT EXISTS (SELECT 1 FROM "cell_dictionary" c
+                          WHERE c."cell_label" = t."cell_tissue")
+    """)
+    unmatched = cursor.fetchone()[0]
+    cursor.execute("""
+        SELECT count(*) FROM (
+            SELECT DISTINCT "cell_tissue" FROM "TFBS_cell_or_tissue"
+            WHERE "cell_tissue" IS NOT NULL) t
+    """)
+    total_labels = cursor.fetchone()[0]
+    if unmatched:
+        report.fail(f'{unmatched} of {total_labels} TFBS_cell_or_tissue labels are not in '
+                    f'cell_dictionary -- the labels look truncated or renormalised; '
+                    f'see instruction/fix_mouse_cell_tissue.sql')
+    else:
+        report.ok(f'all {total_labels} TFBS_cell_or_tissue labels match cell_dictionary')
 
 
 def check_indexes(cursor, report):
@@ -327,6 +394,7 @@ def run(species, report):
     check_schema(cursor, report)
     check_enums(cursor, report)
     check_evidence_codes(cursor, report)
+    check_name_resolution(cursor, report)
     check_indexes(cursor, report)
     check_queries(cursor, species, report)
     if database == 'tfbspedia_mouse':

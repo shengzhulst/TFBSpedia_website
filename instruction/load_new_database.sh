@@ -24,8 +24,9 @@
 set -euo pipefail
 
 SPECIES="${1:-}"
+DUMP="${2:-}"          # optional: load this .sql instead of the v2 archive member
 if [[ "$SPECIES" != "human" && "$SPECIES" != "mouse" ]]; then
-    echo "usage: $0 {human|mouse}" >&2
+    echo "usage: $0 {human|mouse} [path/to/dump.sql]" >&2
     exit 2
 fi
 
@@ -41,14 +42,26 @@ PYTHON="$PROJECT/TFBS_djange/bin/python"
 # species' own v1 ratio: human's data is dominated by very large link tables
 # that store more compactly, so it loads at a lower ratio than mouse.
 # Override if you have a better number:  NEED_GB=170 bash load_new_database.sh human
-case "$SPECIES" in
-    human) NEED_GB="${NEED_GB:-145}" ;;
-    mouse) NEED_GB="${NEED_GB:-18}"  ;;
-esac
+if [[ -n "$DUMP" ]]; then
+    # A loaded database runs about 4x its plain-text dump; measured at 3.9x on
+    # both v2 loads.  Overridable with NEED_GB=...
+    DUMP_GB=$(( $(stat -f%z "$DUMP" 2>/dev/null || stat -c%s "$DUMP") / 1024 / 1024 / 1024 ))
+    NEED_GB="${NEED_GB:-$(( DUMP_GB * 4 ))}"
+else
+    case "$SPECIES" in
+        human) NEED_GB="${NEED_GB:-145}" ;;
+        mouse) NEED_GB="${NEED_GB:-18}"  ;;
+    esac
+fi
 MARGIN_GB=8   # WAL, sort files and index builds all need room beyond the tables
 
 echo "=== pre-flight ==="
-[[ -f "$ARCHIVE" ]] || { echo "  archive not found: $ARCHIVE" >&2; exit 1; }
+if [[ -n "$DUMP" ]]; then
+    [[ -f "$DUMP" ]] || { echo "  dump not found: $DUMP" >&2; exit 1; }
+    echo "  loading: $DUMP"
+else
+    [[ -f "$ARCHIVE" ]] || { echo "  archive not found: $ARCHIVE" >&2; exit 1; }
+fi
 
 AVAIL_GB=$(df -g "$HOME" | tail -1 | awk '{print $4}')
 # The existing database is dropped before the load starts, so its space is
@@ -96,7 +109,10 @@ echo "=== loading $MEMBER ==="
 date
 # ON_ERROR_STOP so a failure aborts here rather than leaving a partial load that
 # looks like it worked.
-if [[ -f "$SQL_DIR/$MEMBER" ]]; then
+if [[ -n "$DUMP" ]]; then
+    echo "  loading $DUMP"
+    psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -q -f "$DUMP"
+elif [[ -f "$SQL_DIR/$MEMBER" ]]; then
     # Already extracted: skip a full pass over the archive.  Members are stored
     # in one gzip stream, so reaching the mouse dump means decompressing the
     # 40 GB human one first.
