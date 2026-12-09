@@ -11,7 +11,7 @@ Three layers of checking, from cheapest to most conclusive:
 
   1. Schema contract  -- every table and column the app addresses by name exists,
      and the enum types still carry the labels the app filters on.
-  2. Index contract   -- the indexes the CSV downloads depend on are present.
+  2. Index contract   -- the indexes searches and CSV downloads depend on are present.
      Without them a download of a large TF falls back to scanning a 200M+ row
      table and the reverse proxy times out (the original "502 Proxy Error").
   3. Live queries     -- every query shape in home/views.py is executed against
@@ -41,6 +41,9 @@ REQUIRED = OrderedDict([
     ('tfbs_name_counts',           ['tfbs', 'all_count', 'tfbs_count', 'predicted_tfbs_count']),
     ('tfbs_confident_score',       ['id', 'confident_score']),
     ('tfbs_importance_score',      ['id', 'importance_score']),
+    # Extra copies of regions stored more than once; searches and downloads
+    # leave them out.  Created by instruction/sql_duplicate_regions.sql.
+    ('tfbs_duplicate_region',      ['ID']),
     # Region detail page, "Specific TF table": where each TF binds inside a
     # region.  tf_evidence is partitioned by region_id across one partition per
     # chromosome; querying the parent lets Postgres prune to the right one.
@@ -91,9 +94,24 @@ REQUIRED_ENUMS = {
 # Verified against TFBS_name when the v2 data was loaded.
 REQUIRED_EVIDENCE_CODES = {'b', 'p'}
 
-# See instruction/sql_index_for_downloads.sql.
+# table -> [(index, what breaks without it, script that creates it)]
 REQUIRED_INDEXES = {
-    'TFBS_name': ['tfbs_name_tfbs_id_idx', 'tfbs_name_predicted_id_idx'],
+    'TFBS_name': [
+        ('tfbs_name_tfbs_id_idx', 'TF searches and CSV downloads will time out',
+         'instruction/sql_index_for_downloads.sql'),
+        ('tfbs_name_predicted_id_idx', 'TF searches and CSV downloads will time out',
+         'instruction/sql_index_for_downloads.sql'),
+    ],
+    'TFBS_position': [
+        ('tfbs_position_location_idx',
+         'region and chromosome searches will scan the whole table',
+         'instruction/sql_index_for_search.sql'),
+    ],
+    'tf_evidence': [
+        ('tf_evidence_cell_tf_region_idx',
+         'searches with a cell line will take tens of seconds',
+         'instruction/sql_index_for_cell_search.sql'),
+    ],
 }
 
 # Django keeps its own tables in whichever database is the "default" alias.
@@ -251,16 +269,15 @@ def check_name_resolution(cursor, report):
 
 
 def check_indexes(cursor, report):
-    print('  download indexes')
+    print('  search and download indexes')
     for table, indexes in REQUIRED_INDEXES.items():
         cursor.execute("SELECT indexname FROM pg_indexes WHERE tablename = %s", [table])
         present = {row[0] for row in cursor.fetchall()}
-        for index in indexes:
+        for index, consequence, script in indexes:
             if index in present:
                 report.ok(f'{index}')
             else:
-                report.fail(f'{index} missing on "{table}" -- CSV downloads will time out; '
-                            f'run instruction/sql_index_for_downloads.sql')
+                report.fail(f'{index} missing on "{table}" -- {consequence}; run {script}')
 
 
 def check_queries(cursor, species, report):
@@ -293,18 +310,23 @@ def check_queries(cursor, species, report):
         ('home page: importance distribution',
          'SELECT "importance_score", count(*) FROM "tfbs_importance_score" GROUP BY 1', []),
         ('search by TF name (paginated)',
-         '''SELECT DISTINCT p."ID", p."seqnames", p."start", p."end"
-            FROM "TFBS_position" p
-            WHERE EXISTS (SELECT 1 FROM "TFBS_name" n WHERE n."ID" = p."ID"
-                          AND (n."TFBS" = %s OR n."predicted_TFBS" = %s))
-            OFFSET 0 LIMIT 25''', [tf, tf]),
+         '''SELECT "ID" FROM (
+                SELECT "ID" FROM "TFBS_name" WHERE "TFBS" = %s
+                UNION
+                SELECT "ID" FROM "TFBS_name" WHERE "predicted_TFBS" = %s
+            ) src ORDER BY "ID" OFFSET 0 LIMIT 25''', [tf, tf]),
         ('search by TF name: count lookup',
          'SELECT all_count, tfbs_count, predicted_tfbs_count FROM tfbs_name_counts WHERE tfbs = %s',
          [tf]),
         ('search by region',
          '''SELECT "ID", "seqnames", "start", "end" FROM "TFBS_position"
-            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-            ORDER BY "start" LIMIT 25''', [seqnames, start, end]),
+            WHERE "seqnames" = %s AND "start" >= %s AND "start" <= %s AND "end" <= %s
+            ORDER BY "start", "end", "ID" LIMIT 25''', [seqnames, start, end, end]),
+        ('search with a cell line: joint evidence filter',
+         '''SELECT DISTINCT e."region_id" FROM "tf_evidence" e
+            WHERE e."tf_id" = ANY(%s) AND e."cell_id" = ANY(%s)
+              AND e."region_id" BETWEEN %s AND %s
+            ORDER BY 1 LIMIT 25''', [[1], [1], region_id, region_id]),
         ('download: TF ids via the index-only union',
          '''SELECT "ID" FROM (
                 SELECT "ID" FROM "TFBS_name" WHERE "TFBS" IN (%s)

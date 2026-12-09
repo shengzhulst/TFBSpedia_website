@@ -264,7 +264,7 @@
             <div class="section-title">Specific TF table</div>
             {% comment %}A server-side download rather than scraping the rendered table:
                the table stops at SPECIFIC_TF_LIMIT rows and the file must not.{% endcomment %}
-            <a class="btn btn-primary mb-3 js-download"
+            <a class="btn btn-primary mb-3"
                href="{% url 'download_specific_tf_sites' pk %}?species={{ species }}">
                 Download Specific TF Table
             </a>
@@ -305,7 +305,7 @@
             {% endif %}
 
             <div class="section-title">Overlap Annotations</div>
-            <button id="download-annotations-btn" class="btn btn-primary mb-3 js-download">Download Overlap Annotations</button>
+            <button id="download-annotations-btn" class="btn btn-primary mb-3">Download Overlap Annotations</button>
             <table class="table table-bordered table-hover">
                 <thead>
                     <tr>
@@ -519,6 +519,5 @@
         });
     })();
     </script>
-    {% include "includes/download_feedback.html" %}
 </body>
 </html> 

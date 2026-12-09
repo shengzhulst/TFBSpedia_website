@@ -1,0 +1,227 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TFBSpedia - API</title>
+    <link href="{% static 'css/bootstrap.min.css' %}" rel="stylesheet">
+    <style>
+        body { background-color: #f8f9fa; color: #333; }
+        .container { max-width: 1000px; margin: 0 auto; padding: 20px; }
+        .section {
+            background: #fff; border-radius: 8px; padding: 24px;
+            margin-bottom: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+        }
+        .section-title {
+            font-size: 1.5rem; font-weight: bold; margin-bottom: 20px;
+            color: #6a1b9a; border-bottom: 2px solid #6a1b9a; padding-bottom: 10px;
+        }
+        .subsection-title {
+            font-size: 1.15rem; font-weight: bold; margin: 24px 0 10px; color: #4a148c;
+        }
+        .section p, .section li { line-height: 1.65; }
+        .endpoint {
+            font-family: ui-monospace, Menlo, Consolas, monospace;
+            background: #f2f2f2; border-radius: 4px; padding: 3px 8px;
+            color: #6a1b9a; font-size: 0.92rem;
+        }
+        pre {
+            background: #1f2430; color: #e6e6e6; border-radius: 6px;
+            padding: 14px 16px; overflow-x: auto; font-size: 0.86rem; line-height: 1.5;
+        }
+        pre .c { color: #8a94a7; }
+        table.params { width: 100%; font-size: 0.92rem; }
+        table.params th { color: #4a148c; white-space: nowrap; }
+        table.params td, table.params th { padding: 7px 10px; vertical-align: top; }
+        table.params code { color: #6a1b9a; }
+        .note {
+            background: #f3e5f5; border-radius: 6px; padding: 14px 18px; margin: 16px 0;
+        }
+    </style>
+</head>
+<body>
+    {% include "includes/topbar.html" %}
+
+    <div class="container">
+        <header class="mb-4">
+            <h1 class="section-title">TFBSpedia API</h1>
+        </header>
+
+        <div class="section">
+            <h2 class="subsection-title">Overview</h2>
+            <p>
+                A read-only HTTP API for querying transcription factor binding regions.
+                Every response is JSON; no key or registration is needed, and requests
+                are plain <code>GET</code>s you can make from a browser, <code>curl</code>,
+                or any HTTP client.
+            </p>
+            <p>Base URL: <span class="endpoint">/api/v1/</span></p>
+            <p>
+                <a href="{% url 'api_root' %}">{% url 'api_root' %}</a> returns a
+                machine-readable index of the endpoints below.
+            </p>
+        </div>
+
+        <div class="section">
+            <h2 class="subsection-title">Endpoints</h2>
+            <table class="table table-sm params">
+                <thead>
+                    <tr><th>Endpoint</th><th>Returns</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><span class="endpoint">GET /api/v1/regions/</span></td>
+                        <td>Binding regions matching your filters. The main endpoint.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="endpoint">GET /api/v1/tfs/</span></td>
+                        <td>Transcription factors available, with region counts.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="endpoint">GET /api/v1/cell-types/</span></td>
+                        <td>Cell lines and tissues available.</td>
+                    </tr>
+                    <tr>
+                        <td><span class="endpoint">GET /api/v1/species/</span></td>
+                        <td>The assemblies held, with headline totals.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="section">
+            <h2 class="subsection-title">Querying regions</h2>
+            <p>
+                <span class="endpoint">GET /api/v1/regions/</span> takes any combination
+                of a genomic interval, a transcription factor, a cell line or tissue, and
+                an assay type. <strong>At least one filter is required.</strong>
+            </p>
+            <table class="table table-sm params">
+                <thead>
+                    <tr><th>Parameter</th><th>Example</th><th>Meaning</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><code>species</code></td>
+                        <td><code>human</code></td>
+                        <td>{% for s in species %}<code>{{ s }}</code>{% if not forloop.last %} or {% endif %}{% endfor %}. Defaults to <code>human</code>.</td>
+                    </tr>
+                    <tr>
+                        <td><code>region</code></td>
+                        <td><code>chr1:10000-20000</code></td>
+                        <td>Genomic interval. <code>chr1,10000,20000</code> also works.</td>
+                    </tr>
+                    <tr>
+                        <td><code>chr</code>, <code>start</code>, <code>end</code></td>
+                        <td><code>chr1</code>, <code>10000</code>, <code>20000</code></td>
+                        <td>The same interval as three parameters, if you prefer.</td>
+                    </tr>
+                    <tr>
+                        <td><code>tf</code></td>
+                        <td><code>CTCF</code></td>
+                        <td>Transcription factor name.</td>
+                    </tr>
+                    <tr>
+                        <td><code>cell_type</code></td>
+                        <td><code>K-562</code></td>
+                        <td>Cell line or tissue. See <code>/api/v1/cell-types/</code> for the exact names.</td>
+                    </tr>
+                    <tr>
+                        <td><code>tfbs_type</code></td>
+                        <td><code>chip</code></td>
+                        <td>{% for t in tfbs_types %}<code>{{ t }}</code>{% if not forloop.last %}, {% endif %}{% endfor %}. <code>chip</code> is measured by ChIP-seq; <code>predicted</code> is inferred from open chromatin.</td>
+                    </tr>
+                    <tr>
+                        <td><code>page</code>, <code>page_size</code></td>
+                        <td><code>1</code>, <code>{{ default_page_size }}</code></td>
+                        <td>{{ default_page_size }} records per page by default, {{ max_page_size }} at most.</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <div class="note">
+                <p style="margin-bottom: 0;">
+                    <strong>Filters combine, they do not merely overlap.</strong> Asking
+                    for <code>tf=CTCF&amp;cell_type=K-562</code> returns regions where
+                    CTCF was actually observed <em>in K-562</em> &mdash; not regions that
+                    happen to bind CTCF somewhere and were separately seen in K-562 for
+                    some other factor.
+                </p>
+            </div>
+        </div>
+
+        <div class="section">
+            <h2 class="subsection-title">Examples</h2>
+
+            <p>Regions bound by CTCF in K-562, measured by ChIP-seq:</p>
+<pre>curl "{{ site_url }}/api/v1/regions/?tf=CTCF&amp;cell_type=K-562&amp;tfbs_type=chip"</pre>
+
+            <p>Everything in a genomic interval:</p>
+<pre>curl "{{ site_url }}/api/v1/regions/?region=chr1:1000000-1100000"</pre>
+
+            <p>A factor inside an interval, in mouse:</p>
+<pre>curl "{{ site_url }}/api/v1/regions/?species=mouse&amp;tf=SOX2&amp;region=chr1:3000000-4000000"</pre>
+
+            <p>Find the exact spelling of a cell type before filtering on it:</p>
+<pre>curl "{{ site_url }}/api/v1/cell-types/?search=K-56"</pre>
+
+            <h3 class="subsection-title">Response shape</h3>
+<pre>{
+  <span class="c">"count"</span>: 62096,          <span class="c">// total matches, not just this page</span>
+  <span class="c">"page"</span>: 1,
+  <span class="c">"page_size"</span>: {{ default_page_size }},
+  <span class="c">"pages"</span>: 621,
+  <span class="c">"next"</span>: "{{ site_url }}/api/v1/regions/?tf=CTCF&amp;page=2",
+  <span class="c">"previous"</span>: null,
+  <span class="c">"species"</span>: "human",
+  <span class="c">"filters"</span>: { <span class="c">"tf"</span>: "CTCF", <span class="c">"cell_type"</span>: "K-562", <span class="c">"tfbs_type"</span>: "chip" },
+  <span class="c">"results"</span>: [
+    {
+      <span class="c">"id"</span>: 1234567,
+      <span class="c">"chr"</span>: "chr1",
+      <span class="c">"start"</span>: 1000123,
+      <span class="c">"end"</span>: 1000456,
+      <span class="c">"confident_score"</span>: 6,
+      <span class="c">"important_score"</span>: 3,
+      <span class="c">"details_url"</span>: "{{ site_url }}/tfbs-details/1234567/?species=human"
+    }
+  ]
+}</pre>
+            <p>
+                <code>confident_score</code> and <code>important_score</code> are explained
+                on the <a href="{% url 'evaluation_metrics' %}">scores page</a>.
+            </p>
+
+            <h3 class="subsection-title">Errors</h3>
+            <p>
+                A bad request returns HTTP 400 and a JSON body saying what was wrong:
+            </p>
+<pre>{ <span class="c">"error"</span>: "region should look like 'chr1:10000-20000'" }</pre>
+        </div>
+
+        <div class="section">
+            <h2 class="subsection-title">Notes</h2>
+            <ul>
+                <li>Results are ordered by region id, which follows genomic position.</li>
+                <li>
+                    Regions are the merged intervals the database is built on; the detail
+                    page for each one lists the individual TF sites inside it.
+                </li>
+                <li>
+                    For bulk work, the CSV downloads on the search pages are a better fit
+                    than paging through this API &mdash; they stream the whole result set
+                    in one request.
+                </li>
+                <li>Please keep request rates reasonable; this is a shared academic server.</li>
+            </ul>
+        </div>
+    </div>
+
+    <footer class="text-center text-muted" style="padding: 20px;">
+        <p>&copy; 2026 TFBSpedia - A Database for Transcription Factor Binding Sites</p>
+    </footer>
+
+    <script src="{% static 'js/bootstrap.bundle.min.js' %}"></script>
+</body>
+</html>

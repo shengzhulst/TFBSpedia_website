@@ -22,5 +22,14 @@ urlpatterns = [
     path('downloads/tf-list/', views.download_tf_list, name='download_tf_list'),
     path('api/tf-names/', views.get_all_tf_names, name='get_all_tf_names'),
     path('api/cell-tissues/', views.get_all_cell_tissues, name='get_all_cell_tissues'),
+
+    # Public REST API.  Versioned so the internal endpoints above, which serve
+    # the site's own tables, can keep changing without breaking callers.
+    path('api/v1/', views.api_root, name='api_root'),
+    path('api/v1/regions/', views.api_regions, name='api_regions'),
+    path('api/v1/tfs/', views.api_tfs, name='api_tfs'),
+    path('api/v1/cell-types/', views.api_cell_types, name='api_cell_types'),
+    path('api/v1/species/', views.api_species, name='api_species'),
+    path('api/docs/', views.api_docs, name='api_docs'),
     path('', include(router.urls)),
 ]

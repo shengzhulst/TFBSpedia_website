@@ -124,6 +124,10 @@ markup rather than living in a separate stylesheet.
             </ul>
         </li>
         <li>
+            <a class="tfbs-tab" href="{% url 'api_docs' %}"
+               {% if request.resolver_match.url_name == 'api_docs' %}aria-current="page"{% endif %}>API</a>
+        </li>
+        <li>
             <a class="tfbs-tab" href="{% url 'about' %}"
                {% if request.resolver_match.url_name == 'about' %}aria-current="page"{% endif %}>About</a>
         </li>

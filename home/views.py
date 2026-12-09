@@ -1,14 +1,16 @@
 from django.shortcuts import render, redirect
-from django.db import connections
+from django.db import connections, DatabaseError
 from django.conf import settings
-import re, traceback, io, json, pickle
+from django.core.cache import cache
+import re, traceback, io, json, pickle, hashlib
 from rest_framework import viewsets, status
 from rest_framework.response import Response
 from .serializers import TFBSSerializer
 import csv
-from django.http import HttpResponse, StreamingHttpResponse
+from django.http import HttpResponse
 from django.contrib import messages
 from django.urls import reverse
+from .downloads import serve_region_csv
 from django.http import JsonResponse
 import os
 
@@ -172,37 +174,135 @@ def load_database_stats(species):
 EVIDENCE_FOR_TFBS_TYPE = {'chip': 'b', 'predicted': 'p'}
 
 
-def joint_region_ids_sql(tf_names=None, cell_line=None, tfbs_type='all'):
+# Answers to queries whose result only changes when a database is reloaded:
+# totals, and the small name lookups below.
+#
+# The results table asks for the total with every page it loads, and for the
+# large filters counting is the expensive part of the request -- seconds, where
+# fetching the 25 rows takes milliseconds.  So each answer is kept twice: in
+# this dict for the life of the worker process, and in Django's cache (files
+# under DOWNLOAD_CACHE_DIR, see settings.CACHES) so that other workers and
+# later restarts do not have to work it out again.
+_query_cache = {}
+_QUERY_CACHE_LIMIT = 5000
+
+
+def _cached_query(db_alias, sql, params):
+    """First row of a query, remembered.  Only for data that does not change."""
+    key = (db_alias, sql, repr(params))    # repr: a parameter may be a list
+    if key in _query_cache:
+        return _query_cache[key]
+
+    shared_key = 'q:' + hashlib.sha256(
+        json.dumps([settings.DOWNLOAD_CACHE_VERSION, db_alias, sql,
+                    [str(p) for p in params]]).encode('utf-8')).hexdigest()
+    row = None
+    try:
+        row = cache.get(shared_key)
+    except Exception as exc:          # an unwritable cache must not break search
+        print(f'[cache] read failed: {exc}')
+    if row is None:
+        with connections[db_alias].cursor() as cursor:
+            cursor.execute(sql, params)
+            row = tuple(cursor.fetchone())
+        try:
+            cache.set(shared_key, row, None)
+        except Exception as exc:
+            print(f'[cache] write failed: {exc}')
+
+    if len(_query_cache) >= _QUERY_CACHE_LIMIT:
+        _query_cache.clear()
+    _query_cache[key] = row
+    return row
+
+
+def _cached_count(db_alias, sql, params):
+    return _cached_query(db_alias, sql, params)[0]
+
+
+def _resolve_tf_ids(db_alias, tf_names):
+    """
+    tf_dictionary IDs for the given names, through the alias table as well: the
+    legacy tables use labels the v2 dictionaries sometimes carry only as an
+    alias.
+    """
+    placeholders = ','.join(['%s'] * len(tf_names))
+    return list(_cached_query(db_alias, f"""
+        SELECT COALESCE(array_agg(DISTINCT "tf_id" ORDER BY "tf_id"), '{{}}') FROM (
+            SELECT "tf_id" FROM "tf_dictionary" WHERE "tf_symbol" IN ({placeholders})
+            UNION
+            SELECT "tf_id" FROM "tf_alias"
+            WHERE upper("raw_name") IN ({placeholders}) AND "tf_id" IS NOT NULL
+        ) ids
+    """, list(tf_names) + [name.upper() for name in tf_names])[0])
+
+
+def _resolve_cell_ids(db_alias, cell_line):
+    """cell_dictionary IDs for a cell line or tissue label, or an alias of one."""
+    return list(_cached_query(db_alias, """
+        SELECT COALESCE(array_agg(DISTINCT "cell_id" ORDER BY "cell_id"), '{}') FROM (
+            SELECT "cell_id" FROM "cell_dictionary" WHERE "cell_label" = %s
+            UNION
+            SELECT "cell_id" FROM "cell_alias"
+            WHERE upper("raw_cell") = upper(%s) AND "cell_id" IS NOT NULL
+        ) ids
+    """, [cell_line, cell_line])[0])
+
+
+def _not_duplicate(id_column):
+    """
+    SQL condition that drops the extra copies of a region.
+
+    "TFBS_position" stores some regions several times over -- the same
+    coordinates, TFs, cell lines and evidence under different IDs.
+    "tfbs_duplicate_region" lists every copy but the first
+    (instruction/sql_duplicate_regions.sql), and every search and download
+    leaves those IDs out, so a region is listed and counted once.
+
+    It has to happen inside the query.  Hiding repeats after a page of 25 had
+    been fetched left pages nearly empty: FOXP3's first page showed 3 rows.
+    """
+    return (f'NOT EXISTS (SELECT 1 FROM "tfbs_duplicate_region" dup '
+            f'WHERE dup."ID" = {id_column})')
+
+
+# A region-ID query that matches nothing, for names that resolve to nothing.
+NO_REGION_IDS_SQL = 'SELECT NULL::integer AS "ID" WHERE false'
+
+
+def joint_region_ids_sql(db_alias, tf_names=None, cell_line=None, tfbs_type='all',
+                         id_range=None):
     """
     Build a subquery selecting region IDs that satisfy every supplied filter on
     the same piece of evidence, plus its parameters.
 
-    Names resolve through the dictionaries and their alias tables: the legacy
-    tables use labels the v2 dictionaries sometimes carry only as an alias.
+    Names are resolved to dictionary IDs here, ahead of the query, and passed in
+    as plain values.  Leaving the lookups in as subqueries hid from the planner
+    which TF and cell were meant: it could not tell CTCF in K-562 from an
+    average pair, gave up on the (tf_id, cell_id, region_id) index and took ten
+    seconds over what is a 50 ms index-only scan.
+
+    id_range, an inclusive (low, high) pair of region IDs, narrows the scan to
+    part of tf_evidence.  The table is partitioned on region_id, so this is what
+    confines a search within one chromosome to that chromosome's partition.
+
     Returns (None, None) when there is nothing to filter on.
     """
     conditions, params = [], []
 
     if tf_names:
-        placeholders = ','.join(['%s'] * len(tf_names))
-        conditions.append(
-            'e."tf_id" IN ('
-            '  SELECT "tf_id" FROM "tf_dictionary" WHERE "tf_symbol" IN (' + placeholders + ')'
-            '  UNION'
-            '  SELECT "tf_id" FROM "tf_alias"'
-            '  WHERE upper("raw_name") IN (' + placeholders + ') AND "tf_id" IS NOT NULL)'
-        )
-        params += list(tf_names) + [name.upper() for name in tf_names]
+        tf_ids = _resolve_tf_ids(db_alias, tf_names)
+        if not tf_ids:
+            return NO_REGION_IDS_SQL, []
+        conditions.append('e."tf_id" = ANY(%s)')
+        params.append(tf_ids)
 
     if cell_line:
-        conditions.append(
-            'e."cell_id" IN ('
-            '  SELECT "cell_id" FROM "cell_dictionary" WHERE "cell_label" = %s'
-            '  UNION'
-            '  SELECT "cell_id" FROM "cell_alias"'
-            '  WHERE upper("raw_cell") = upper(%s) AND "cell_id" IS NOT NULL)'
-        )
-        params += [cell_line, cell_line]
+        cell_ids = _resolve_cell_ids(db_alias, cell_line)
+        if not cell_ids:
+            return NO_REGION_IDS_SQL, []
+        conditions.append('e."cell_id" = ANY(%s)')
+        params.append(cell_ids)
 
     evidence = EVIDENCE_FOR_TFBS_TYPE.get(tfbs_type)
     if evidence:
@@ -212,9 +312,93 @@ def joint_region_ids_sql(tf_names=None, cell_line=None, tfbs_type='all'):
     if not conditions:
         return None, None
 
-    sql = ('SELECT DISTINCT e."region_id" AS "ID" FROM "tf_evidence" e WHERE '
-           + ' AND '.join(conditions))
+    if id_range:
+        conditions.append('e."region_id" BETWEEN %s AND %s')
+        params += list(id_range)
+
+    # Copies of a region are dropped after DISTINCT, not before: a region has
+    # several evidence rows, and checking each ID once is a third of the work.
+    sql = ('SELECT ev."ID" FROM ('
+           'SELECT DISTINCT e."region_id" AS "ID" FROM "tf_evidence" e WHERE '
+           + ' AND '.join(conditions) + ') ev WHERE ' + _not_duplicate('ev."ID"'))
     return sql, params
+
+
+def _page_window(request):
+    """(offset, limit) asked for by the results table, within sane bounds."""
+    source = getattr(request, 'query_params', None)
+    if source is None:
+        source = request.GET if request is not None else {}
+    try:
+        offset = int(source.get('start', 0) or 0)
+        limit = int(source.get('length', 25) or 25)
+    except (TypeError, ValueError):
+        offset, limit = 0, 25
+    return max(offset, 0), min(max(limit, 1), 1000)
+
+
+def _location_condition(chromosome, start, end, alias=''):
+    """
+    WHERE fragment and parameters for regions lying inside one interval; a None
+    start or end means the whole chromosome.
+
+    '"start" <= end' is implied by '"end" <= end' and changes no result.  It is
+    there for the planner: with it the ("seqnames", "start", ...) index is read
+    only between the interval's two edges, instead of from its left edge to the
+    end of the chromosome.
+    """
+    prefix = f'{alias}.' if alias else ''
+    if start is None or end is None:
+        return f'{prefix}"seqnames" = %s', [chromosome]
+    return (f'({prefix}"seqnames" = %s AND {prefix}"start" >= %s '
+            f'AND {prefix}"start" <= %s AND {prefix}"end" <= %s)',
+            [chromosome, start, end, end])
+
+
+def _locations_condition(locations, alias=''):
+    """_location_condition for several intervals, any of which may match."""
+    branches, params = [], []
+    for chromosome, start, end in locations:
+        branch, branch_params = _location_condition(chromosome, start, end, alias)
+        branches.append(branch)
+        params += branch_params
+    return '(' + ' OR '.join(branches) + ')', params
+
+
+def _locations_id_range(db_alias, locations):
+    """
+    Lowest and highest region ID found inside any of locations, or None if they
+    hold no regions at all.
+
+    Region IDs were handed out chromosome by chromosome, so this is a narrow
+    band.  Nothing relies on that for correctness: the band only ever serves as
+    an extra bound alongside the real coordinate filter.
+    """
+    condition, params = _locations_condition(locations)
+    # OFFSET 0 keeps the planner from "optimising" min/max into a walk along the
+    # primary key until it meets the first region of the chromosome -- six
+    # seconds for chr3, against 0.2 s for reading the location index.
+    low, high = _cached_query(
+        db_alias,
+        f'SELECT min("ID"), max("ID") FROM ('
+        f'SELECT "ID" FROM "TFBS_position" WHERE {condition} OFFSET 0) ids', params)
+    return None if low is None else (low, high)
+
+
+def _unique_by_coordinates(rows):
+    """Collapse regions sharing exact coordinates, keeping the first."""
+    seen, unique = set(), []
+    for row in rows:
+        key = (row['seqnames'], row['start'], row['end'])
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    return unique
+
+
+def _fetch_dicts(cursor):
+    columns = [col[0] for col in cursor.description]
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
 def joint_search(db_alias, tf_names=None, cell_line=None, tfbs_type='all',
@@ -225,9 +409,23 @@ def joint_search(db_alias, tf_names=None, cell_line=None, tfbs_type='all',
     Used whenever a cell line is selected.  Without one the older TFBS_name path
     is equivalent and better optimised for very large TFs, so it stays in place.
     """
-    ids_sql, ids_params = joint_region_ids_sql(tf_names, cell_line, tfbs_type)
+    id_range = None
+    if locations:
+        id_range = _locations_id_range(db_alias, locations)
+        if id_range is None:
+            return [], 0
+
+    ids_sql, ids_params = joint_region_ids_sql(
+        db_alias, tf_names, cell_line, tfbs_type, id_range=id_range)
     if ids_sql is None:
         return [], 0
+
+    if not locations and not chromosome:
+        # Nothing but the evidence filters: count and page the IDs themselves.
+        total = _cached_count(
+            db_alias, f'SELECT count(*) FROM ({ids_sql}) ids', ids_params)
+        window = None if no_pagination else _page_window(request)
+        return _regions_for_ids_sql(db_alias, ids_sql, ids_params, window), total
 
     where = ['p."ID" IN (' + ids_sql + ')']
     where_params = list(ids_params)
@@ -237,49 +435,27 @@ def joint_search(db_alias, tf_names=None, cell_line=None, tfbs_type='all',
         where_params.append(chromosome)
 
     if locations:
-        branches = []
-        for chrom, start, end in locations:
-            if start is None or end is None:
-                branches.append('p."seqnames" = %s')
-                where_params.append(chrom)
-            else:
-                branches.append('(p."seqnames" = %s AND p."start" >= %s AND p."end" <= %s)')
-                where_params += [chrom, start, end]
-        where.append('(' + ' OR '.join(branches) + ')')
+        condition, condition_params = _locations_condition(locations, 'p')
+        where.append(condition)
+        where_params += condition_params
 
     clause = ' AND '.join(where)
 
-    with connections[db_alias].cursor() as cursor:
-        cursor.execute('SELECT count(*) FROM "TFBS_position" p WHERE ' + clause,
-                       where_params)
-        total = cursor.fetchone()[0]
+    total = _cached_count(
+        db_alias, 'SELECT count(*) FROM "TFBS_position" p WHERE ' + clause, where_params)
 
-        sql = ('SELECT p."ID", p."seqnames", p."start", p."end" '
-               'FROM "TFBS_position" p WHERE ' + clause + ' ORDER BY p."ID"')
-        params = list(where_params)
-        if not no_pagination:
-            source = getattr(request, 'query_params', None)
-            if source is None:
-                source = request.GET if request is not None else {}
-            offset = int(source.get('start', 0) or 0)
-            limit = int(source.get('length', 25) or 25)
-            sql += ' OFFSET %s LIMIT %s'
-            params += [offset, limit]
+    sql = ('SELECT p."ID", p."seqnames", p."start", p."end" '
+           'FROM "TFBS_position" p WHERE ' + clause + ' ORDER BY p."ID"')
+    params = list(where_params)
+    if not no_pagination:
+        sql += ' OFFSET %s LIMIT %s'
+        params += list(_page_window(request))
+    with connections[db_alias].cursor() as cursor:
         cursor.execute(sql, params)
-        columns = [col[0] for col in cursor.description]
-        rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        rows = _fetch_dicts(cursor)
 
     return rows, total
 
-
-def _get_name_condition_and_params(tf_name, tfbs_type):
-    """Return (condition_sql_fragment, params_list) for TFBS_name filtering."""
-    if tfbs_type == 'chip':
-        return 'n."TFBS" = %s', [tf_name]
-    elif tfbs_type == 'predicted':
-        return 'n."predicted_TFBS" = %s', [tf_name]
-    else:
-        return '(n."TFBS" = %s OR n."predicted_TFBS" = %s)', [tf_name, tf_name]
 
 def index(request):
     # Both species are sent to the page so its Human/Mouse toggle can switch
@@ -347,7 +523,6 @@ class TFBSViewSet(viewsets.ViewSet):
 
             # Add action links to each result (if results aren't empty)
             for result in results:
-                print("Setting actions for ID:", result.get('ID'))  # Debug
                 result['actions'] = f"/tfbs-details/{result['ID']}/?species={species}"
 
             # Format response for DataTables
@@ -373,56 +548,73 @@ class TFBSViewSet(viewsets.ViewSet):
             }, status=status.HTTP_200_OK)  # Return 200 so DataTables can display the error
 
 # ---------------------------------------------------------------------------
-# CSV downloads
+# Region ID queries
 #
-# A download is unbounded -- a single TF such as ESR1 matches over a million
-# regions -- so nothing here collects rows into a list or buffers the CSV in
-# the response.  Doing either used to push the request past the reverse proxy's
-# timeout and return "502 Proxy Error".
+# Searches and CSV downloads both start from a query returning the IDs of the
+# matching regions; these build it.  The downloads themselves are produced by
+# home/downloads.py.
 # ---------------------------------------------------------------------------
 
 # "UNKNOWN" stands in for regions whose TF was never assigned; it is not a
 # transcription factor, so it is left out of the TF list download.
 PLACEHOLDER_TF_NAMES = {'UNKNOWN'}
 
-DOWNLOAD_CSV_HEADER = ['Chromosome', 'Start', 'End', 'ID', 'Confident_Score', 'Important_Score']
-
-# IDs taken from the ID cursor, and rows fetched, per round trip.  Keeping this
-# small is what makes the row query a nested loop of index scans, which starts
-# returning immediately, rather than a hash join that has to scan the 69M row
-# position table and both score tables before emitting anything.
-DOWNLOAD_CHUNK_SIZE = 10000
+# Above this many names a batch falls back to one IN (...) list per column.
+# Below it each name gets its own UNION branch, which is what keeps the result
+# in ID order without a sort (see _tf_name_ids_sql).
+TF_NAME_BRANCH_LIMIT = 50
 
 
-class _CsvEcho:
-    """Minimal file-like sink so csv.writer hands each row back as a string."""
-
-    def write(self, value):
-        return value
+TFBS_NAME_ID = '"TFBS_name"."ID"'
 
 
 def _tf_name_ids_sql(tf_names, tfbs_type):
     """
     Build a query selecting the distinct "TFBS_position" IDs bound by any of
-    tf_names, in ID order, plus its parameters.
+    tf_names, plus its parameters.
 
-    Each UNION branch filters on a single "TFBS_name" column so it can be
+    Each UNION branch filters one "TFBS_name" column on one name, so it is
     served by that column's ("column", "ID") index as an index-only scan whose
-    output is already sorted -- the two branches then merge, no sort needed.
+    output is already in ID order.  The branches then merge without a sort,
+    which lets "ORDER BY ID LIMIT 25" stop after reading a few dozen index
+    entries however many regions the TF has.
+
     A combined '"TFBS" = %s OR "predicted_TFBS" = %s' filter can use neither
-    index and degrades into a full scan of the 200M+ row table.
+    index: Postgres walks the 226M row table in ID order discarding rows until
+    it has found a page of matches, or scans the whole of it.  That was the
+    search page's 10-20 second waits.
     See instruction/sql_index_for_downloads.sql for the indexes.
     """
-    placeholders = ','.join(['%s'] * len(tf_names))
-    branches, params = [], []
+    columns = []
     if tfbs_type != 'predicted':
-        branches.append(f'SELECT "ID" FROM "TFBS_name" WHERE "TFBS" IN ({placeholders})')
-        params += list(tf_names)
+        columns.append('TFBS')
     if tfbs_type != 'chip':
-        branches.append(f'SELECT "ID" FROM "TFBS_name" WHERE "predicted_TFBS" IN ({placeholders})')
-        params += list(tf_names)
-    # UNION, not UNION ALL: a region matched by both columns is emitted once.
+        columns.append('predicted_TFBS')
+
+    branches, params = [], []
+    if len(tf_names) <= TF_NAME_BRANCH_LIMIT:
+        for column in columns:
+            for name in tf_names:
+                branches.append(f'SELECT "ID" FROM "TFBS_name" WHERE "{column}" = %s '
+                                f'AND {_not_duplicate(TFBS_NAME_ID)}')
+                params.append(name)
+    else:
+        placeholders = ','.join(['%s'] * len(tf_names))
+        for column in columns:
+            branches.append(
+                f'SELECT "ID" FROM "TFBS_name" WHERE "{column}" IN ({placeholders}) '
+                f'AND {_not_duplicate(TFBS_NAME_ID)}')
+            params += list(tf_names)
+
+    if len(branches) == 1:
+        # Nothing to UNION with, so remove repeats of a region explicitly: it
+        # has one "TFBS_name" row per TF it carries in the other column.
+        return branches[0].replace('SELECT "ID"', 'SELECT DISTINCT "ID"', 1), params
+    # UNION, not UNION ALL: a region matched by several branches is emitted once.
     return '\nUNION\n'.join(branches), params
+
+
+POSITION_ID = '"TFBS_position"."ID"'
 
 
 def _locations_ids_sql(locations):
@@ -431,124 +623,52 @@ def _locations_ids_sql(locations):
     list of (chromosome, start, end) tuples.  A None start or end means "the
     whole chromosome".
     """
-    branches, params = [], []
-    for chromosome, start, end in locations:
-        if start is None or end is None:
-            branches.append('"seqnames" = %s')
-            params += [chromosome]
-        else:
-            branches.append('("seqnames" = %s AND "start" >= %s AND "end" <= %s)')
-            params += [chromosome, start, end]
-    return f'SELECT "ID" FROM "TFBS_position" WHERE {" OR ".join(branches)}', params
+    condition, params = _locations_condition(locations)
+    return (f'SELECT "ID" FROM "TFBS_position" WHERE {condition} '
+            f'AND {_not_duplicate(POSITION_ID)}'), params
 
 
-def _restrict_ids_to_locations(ids_sql, ids_params, locations):
-    """Narrow a region-ID subquery to the given genomic intervals."""
-    branches, params = [], list(ids_params)
-    for chrom, start, end in locations:
-        if start is None or end is None:
-            branches.append('q."seqnames" = %s')
-            params.append(chrom)
-        else:
-            branches.append('(q."seqnames" = %s AND q."start" >= %s AND q."end" <= %s)')
-            params += [chrom, start, end]
+def _joint_ids_in_locations_sql(db_alias, locations, cell_line, tfbs_type):
+    """
+    Region IDs inside any of locations that also satisfy the cell line and
+    assay filters, as a query plus parameters.
+    """
+    id_range = _locations_id_range(db_alias, locations)
+    if id_range is None:
+        return NO_REGION_IDS_SQL, []
+    ids_sql, ids_params = joint_region_ids_sql(
+        db_alias, None, cell_line, tfbs_type, id_range=id_range)
+    condition, condition_params = _locations_condition(locations, 'q')
     sql = ('SELECT q."ID" FROM "TFBS_position" q WHERE q."ID" IN (' + ids_sql + ') '
-           'AND (' + ' OR '.join(branches) + ')')
-    return sql, params
+           'AND ' + condition)
+    return sql, list(ids_params) + condition_params
 
 
-def _download_rows_sql(chromosome=None):
-    """SQL returning the CSV columns for one chunk of "TFBS_position" IDs."""
-    # The score tables are joined here instead of being looked up afterwards:
-    # the previous implementation gathered every ID first and then issued an
-    # IN (...) list holding one literal per row, which for ESR1 meant a single
-    # statement carrying more than a million literals.
-    return f'''
-        SELECT p."seqnames", p."start", p."end", p."ID",
-               c."confident_score", i."importance_score"
-        FROM "TFBS_position" p
-        LEFT JOIN "tfbs_confident_score"  c ON c."id" = p."ID"
-        LEFT JOIN "tfbs_importance_score" i ON i."id" = p."ID"
-        WHERE p."ID" = ANY(%s)
-        {'AND p."seqnames" = %s' if chromosome else ''}
-        ORDER BY p."ID"
-    '''
-
-
-def _stream_download_csv(db_alias, ids_sql, ids_params, filename,
-                         chromosome=None, allowed_ids=None):
+def _regions_for_ids_sql(db_alias, ids_sql, ids_params, window=None):
     """
-    Stream a CSV attachment holding one row per region selected by ids_sql.
+    Rows of the results table for the regions ids_sql selects, in ID order.
 
-    Deliberately two phases.  A server-side cursor walks the matching IDs in ID
-    order, and each chunk of them is resolved to positions and scores by its own
-    small query, so bytes reach the client within a second and keep flowing --
-    a single joined query over a million IDs is planned as hash joins over the
-    full tables and returns nothing at all for half a minute.
-
-    Regions sharing exact coordinates are collapsed to one row, matching what
-    the paginated search reports.  Such regions are usually but not always
-    neighbours in ID order, so the coordinates seen so far are tracked in full;
-    packing each one into a single int keeps that to a few tens of MB even for
-    the largest TF, against the gigabyte the old collect-everything version
-    needed.
+    window is (offset, limit), or None for everything.  The IDs are paged first
+    and only that page is looked up in "TFBS_position", so the cost of a page
+    does not depend on how many regions match.
     """
-    allowed = set(allowed_ids) if allowed_ids is not None else None
-    rows_sql = _download_rows_sql(chromosome)
-    rows_params_tail = [chromosome] if chromosome else []
-
-    # Declared outside the generator so a bad statement raises before any bytes
-    # have been written, leaving only the fetching to response iteration.
-    id_cursor = connections[db_alias].chunked_cursor()
-    id_cursor.itersize = DOWNLOAD_CHUNK_SIZE
-    try:
-        id_cursor.execute(f'SELECT "ID" FROM ({ids_sql}) src ORDER BY "ID"', ids_params)
-    except Exception:
-        id_cursor.close()
-        raise
-
-    def rows():
-        writer = csv.writer(_CsvEcho())
-        yield writer.writerow(DOWNLOAD_CSV_HEADER)
-        seen = set()
-        chromosome_ids = {}
-        try:
-            with connections[db_alias].cursor() as cursor:
-                while True:
-                    ids = [row[0] for row in id_cursor.fetchmany(DOWNLOAD_CHUNK_SIZE)]
-                    if not ids:
-                        break
-                    if allowed is not None:
-                        ids = [i for i in ids if i in allowed]
-                        if not ids:
-                            continue
-                    cursor.execute(rows_sql, [ids] + rows_params_tail)
-                    for seqnames, start, end, tfbs_id, confident, important in cursor.fetchall():
-                        chromosome_id = chromosome_ids.setdefault(seqnames, len(chromosome_ids))
-                        key = (chromosome_id << 64) | (start << 32) | end
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        yield writer.writerow([
-                            seqnames, start, end, tfbs_id,
-                            '' if confident is None else confident,
-                            '' if important is None else important,
-                        ])
-        finally:
-            # Also reached when the client disconnects part way through.
-            id_cursor.close()
-
-    response = StreamingHttpResponse(rows(), content_type='text/csv')
-    response['Content-Disposition'] = f'attachment; filename="{filename}"'
-    return response
-
-
-def _empty_download_csv(filename):
-    """A header-only CSV, for filters that cannot match anything."""
-    response = HttpResponse(content_type='text/csv')
-    response['Content-Disposition'] = f'attachment; filename="{filename}"'
-    csv.writer(response).writerow(DOWNLOAD_CSV_HEADER)
-    return response
+    sql = f'SELECT "ID" FROM ({ids_sql}) src ORDER BY "ID"'
+    params = list(ids_params)
+    if window is not None:
+        sql += ' OFFSET %s LIMIT %s'
+        params += list(window)
+    with connections[db_alias].cursor() as cursor:
+        cursor.execute(sql, params)
+        ids = [row[0] for row in cursor.fetchall()]
+        if not ids:
+            return []
+        cursor.execute("""
+            SELECT "ID", "seqnames", "start", "end"
+            FROM "TFBS_position"
+            WHERE "ID" = ANY(%s)
+            ORDER BY "ID"
+        """, [ids])
+        return _unique_by_coordinates(_fetch_dicts(cursor))
 
 
 def download_results(request):
@@ -563,18 +683,19 @@ def download_results(request):
     if cell_line:
         # Cell line selected: the TF, the cell line and the assay all have to
         # hold on the same evidence row, which only tf_evidence can express.
-        locations = [parse_genomic_location(query)] if is_genomic_location(query) else None
-        ids_sql, ids_params = joint_region_ids_sql(
-            None if locations else [query], cell_line, tfbs_type)
-        if locations:
-            ids_sql, ids_params = _restrict_ids_to_locations(ids_sql, ids_params, locations)
+        if is_genomic_location(query):
+            ids_sql, ids_params = _joint_ids_in_locations_sql(
+                db_alias, [parse_genomic_location(query)], cell_line, tfbs_type)
+        else:
+            ids_sql, ids_params = joint_region_ids_sql(
+                db_alias, [query], cell_line, tfbs_type)
     elif is_genomic_location(query):
         ids_sql, ids_params = _locations_ids_sql([parse_genomic_location(query)])
     else:
         ids_sql, ids_params = _tf_name_ids_sql([query], tfbs_type)
 
-    return _stream_download_csv(
-        db_alias, ids_sql, ids_params, 'search_results.csv',
+    return serve_region_csv(
+        request, db_alias, ids_sql, ids_params, 'search_results.csv',
         chromosome=chromosome,
     )
 
@@ -663,7 +784,6 @@ def gather_scores(pk, species='human'):
             WHERE "id" = %s
         ''', [pk])
         important_score = cursor.fetchall()
-        print(important_score)
         return {
             'confident_score': confident_score if confident_score and confident_score[0] is not None else None,
             'important_score': important_score if important_score and important_score[0] is not None else None
@@ -677,7 +797,6 @@ def get_overlap_annotations(tfbs_id, species='human'):
     db_alias = 'human' if species == 'human' else 'mouse'
     from django.db import connections
     overlap_annotations = []
-    print(db_alias)
     with connections[db_alias].cursor() as cursor:
         # 1. Get Enhancer information
         cursor.execute('''
@@ -872,7 +991,6 @@ def get_overlap_annotations(tfbs_id, species='human'):
                 'end': row[2],
                 'extra': ''
             })
-        print(overlap_annotations)
     return overlap_annotations
 
 # Rows the "Specific TF table" shows before truncating.  A handful of regions
@@ -1118,130 +1236,70 @@ def parse_genomic_location(query):
         # For chromosome-only queries
         return query, None, None
 
+def _location_rows(db_alias, chromosome, start, end, window=None):
+    """
+    Regions inside one interval (or on one chromosome), in genomic order.
+
+    Ordered exactly as the ("seqnames", "start", "end", "ID") index is, so a
+    page is read straight off the index with no sort.
+    See instruction/sql_index_for_search.sql.
+    """
+    condition, params = _location_condition(chromosome, start, end)
+    sql = (f'SELECT "ID", "seqnames", "start", "end" FROM "TFBS_position" '
+           f'WHERE {condition} AND {_not_duplicate(POSITION_ID)} '
+           f'ORDER BY "start", "end", "ID"')
+    if window is not None:
+        sql += ' OFFSET %s LIMIT %s'
+        params = params + list(window)
+    with connections[db_alias].cursor() as cursor:
+        cursor.execute(sql, params)
+        return _fetch_dicts(cursor)
+
+
+def _location_count(db_alias, chromosome, start, end):
+    condition, params = _location_condition(chromosome, start, end)
+    return _cached_count(
+        db_alias, f'SELECT COUNT(*) FROM "TFBS_position" WHERE {condition} '
+                  f'AND {_not_duplicate(POSITION_ID)}', params)
+
+
+def _tf_name_count(db_alias, tf_names, tfbs_type):
+    """Regions per TF from the pre-computed tfbs_name_counts, summed."""
+    column = {'chip': 'tfbs_count', 'predicted': 'predicted_tfbs_count'}.get(
+        tfbs_type, 'all_count')
+    placeholders = ','.join(['%s'] * len(tf_names))
+    total = _cached_count(
+        db_alias,
+        f'SELECT COALESCE(SUM({column}), 0) FROM tfbs_name_counts '
+        f'WHERE tfbs IN ({placeholders})',
+        list(tf_names))
+
+    # tfbs_name_counts counts every copy of a duplicated region; take the extra
+    # copies off again, TF by TF, so the total matches the rows listed.
+    name_columns = {'chip': ['TFBS'], 'predicted': ['predicted_TFBS']}.get(
+        tfbs_type, ['TFBS', 'predicted_TFBS'])
+    for name in tf_names:
+        matches = ' OR '.join(
+            f'EXISTS (SELECT 1 FROM "TFBS_name" n WHERE n."{name_column}" = %s '
+            f'AND n."ID" = dup."ID")' for name_column in name_columns)
+        total -= _cached_count(
+            db_alias,
+            f'SELECT count(*) FROM "tfbs_duplicate_region" dup WHERE {matches}',
+            [name] * len(name_columns))
+    return max(total, 0)
+
+
 def search_by_location(db_alias, chromosome, start, end, request, no_pagination=False, cell_line=None):
     if cell_line:
         return joint_search(db_alias, cell_line=cell_line,
                             locations=[(chromosome, start, end)],
                             request=request, no_pagination=no_pagination)
 
-    allowed_ids = None
-
     try:
-        with connections[db_alias].cursor() as cursor:
-            if not no_pagination:
-                offset = int(getattr(request, 'query_params', request.GET).get('start', 0))
-                limit = int(getattr(request, 'query_params', request.GET).get('length', 25))
-
-            # Chromosome-only search
-            if start is None or end is None:
-                if allowed_ids is not None:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s AND "ID" = ANY(%s)
-                    """, [chromosome, allowed_ids])
-                else:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s
-                    """, [chromosome])
-                count = cursor.fetchone()[0]
-
-                if no_pagination:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                        """, [chromosome, allowed_ids])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s
-                            ORDER BY "start"
-                        """, [chromosome])
-                else:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, allowed_ids, offset, limit])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, offset, limit])
-            else:
-                # Genomic region search
-                if allowed_ids is not None:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                        AND "ID" = ANY(%s)
-                    """, [chromosome, start, end, allowed_ids])
-                else:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                    """, [chromosome, start, end])
-                count = cursor.fetchone()[0]
-
-                if no_pagination:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                        """, [chromosome, start, end, allowed_ids])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            ORDER BY "start"
-                        """, [chromosome, start, end])
-                else:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, start, end, allowed_ids, offset, limit])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, start, end, offset, limit])
-
-            columns = [col[0] for col in cursor.description]
-            raw_results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-            seen = set()
-            results = []
-            for row in raw_results:
-                key = (row['seqnames'], row['start'], row['end'])
-                if key not in seen:
-                    seen.add(key)
-                    results.append(row)
-            return results, count
+        window = None if no_pagination else _page_window(request)
+        count = _location_count(db_alias, chromosome, start, end)
+        rows = _location_rows(db_alias, chromosome, start, end, window)
+        return _unique_by_coordinates(rows), count
     except Exception as e:
         print(f"Database error in search_by_location: {str(e)}")
         raise
@@ -1255,106 +1313,11 @@ def search_by_tf_name(db_alias, tf_name, request, no_pagination=False, cell_line
                             tfbs_type=tfbs_type, request=request,
                             no_pagination=no_pagination)
 
-    allowed_ids = None
-
-    name_cond, name_params = _get_name_condition_and_params(tf_name, tfbs_type)
-
     try:
-        with connections[db_alias].cursor() as cursor:
-            if allowed_ids is not None:
-                # Use pre-built CSV count — avoids a full COUNT(*) DB query
-                all_count = get_tf_count_from_csv(species, cell_line, tf_name, tfbs_type)
-            else:
-                cursor.execute("""
-                    SELECT all_count, tfbs_count, predicted_tfbs_count
-                    FROM tfbs_name_counts
-                    WHERE tfbs = %s
-                """, [tf_name])
-                count_info = cursor.fetchone()
-                if tfbs_type == 'chip':
-                    all_count = count_info[1] if count_info else 0
-                elif tfbs_type == 'predicted':
-                    all_count = count_info[2] if count_info else 0
-                else:
-                    all_count = count_info[0] if count_info else 0
-
-            if no_pagination:
-                if allowed_ids is not None:
-                    cursor.execute(f"""
-                        SELECT DISTINCT
-                            p."ID",
-                            p."seqnames",
-                            p."start",
-                            p."end"
-                        FROM "TFBS_position" p
-                        WHERE p."ID" = ANY(%s)
-                        AND EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {name_cond}
-                        )
-                    """, [allowed_ids] + name_params)
-                else:
-                    cursor.execute(f"""
-                        SELECT DISTINCT
-                            p."ID",
-                            p."seqnames",
-                            p."start",
-                            p."end"
-                        FROM "TFBS_position" p
-                        WHERE EXISTS (
-                            SELECT 1
-                            FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {name_cond}
-                        )
-                    """, name_params)
-            else:
-                offset = int(request.query_params.get('start', 0))
-                limit = int(request.query_params.get('length', 25))
-                if allowed_ids is not None:
-                    cursor.execute(f"""
-                        SELECT DISTINCT
-                            p."ID",
-                            p."seqnames",
-                            p."start",
-                            p."end"
-                        FROM "TFBS_position" p
-                        WHERE p."ID" = ANY(%s)
-                        AND EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {name_cond}
-                        )
-                        OFFSET %s LIMIT %s
-                    """, [allowed_ids] + name_params + [offset, limit])
-                else:
-                    cursor.execute(f"""
-                        SELECT DISTINCT
-                            p."ID",
-                            p."seqnames",
-                            p."start",
-                            p."end"
-                        FROM "TFBS_position" p
-                        WHERE EXISTS (
-                            SELECT 1
-                            FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {name_cond}
-                        )
-                        OFFSET %s LIMIT %s
-                    """, name_params + [offset, limit])
-
-            columns = [col[0] for col in cursor.description]
-            raw_results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-            seen = set()
-            results = []
-            for row in raw_results:
-                key = (row['seqnames'], row['start'], row['end'])
-                if key not in seen:
-                    seen.add(key)
-                    results.append(row)
-            return results, all_count
+        window = None if no_pagination else _page_window(request)
+        count = _tf_name_count(db_alias, [tf_name], tfbs_type)
+        ids_sql, ids_params = _tf_name_ids_sql([tf_name], tfbs_type)
+        return _regions_for_ids_sql(db_alias, ids_sql, ids_params, window), count
     except Exception as e:
         print(f"Database error in search_by_tf_name: {str(e)}")
         raise
@@ -1371,103 +1334,12 @@ def batch_search_by_tf_name(db_alias, tf_names, request=None, no_pagination=Fals
                             tfbs_type=tfbs_type, request=request,
                             no_pagination=no_pagination)
 
-    allowed_ids = None
-
-    placeholders = ','.join(['%s'] * len(tf_names))
-    # Build the IN-based condition for multiple TF names
-    if tfbs_type == 'chip':
-        batch_name_cond = f'n."TFBS" IN ({placeholders})'
-        batch_name_params = tf_names
-    elif tfbs_type == 'predicted':
-        batch_name_cond = f'n."predicted_TFBS" IN ({placeholders})'
-        batch_name_params = tf_names
-    else:
-        batch_name_cond = f'(n."TFBS" IN ({placeholders}) OR n."predicted_TFBS" IN ({placeholders}))'
-        batch_name_params = tf_names + tf_names
-
     try:
-        with connections[db_alias].cursor() as cursor:
-            # Get total count
-            if allowed_ids is not None:
-                # Use CSV count data — sum across all requested TF names
-                total_count = sum(
-                    get_tf_count_from_csv(species, cell_line, tf_name, tfbs_type)
-                    for tf_name in tf_names
-                )
-            else:
-                cursor.execute(f"""
-                    SELECT all_count, tfbs_count, predicted_tfbs_count
-                    FROM tfbs_name_counts
-                    WHERE tfbs IN ({placeholders})
-                """, tf_names)
-                rows = cursor.fetchall()
-                if tfbs_type == 'chip':
-                    total_count = sum(r[1] for r in rows) if rows else 0
-                elif tfbs_type == 'predicted':
-                    total_count = sum(r[2] for r in rows) if rows else 0
-                else:
-                    total_count = sum(r[0] for r in rows) if rows else 0
-
-            if no_pagination:
-                if allowed_ids is not None:
-                    cursor.execute(f"""
-                        SELECT DISTINCT p."ID", p."seqnames", p."start", p."end"
-                        FROM "TFBS_position" p
-                        WHERE p."ID" = ANY(%s)
-                        AND EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {batch_name_cond}
-                        )
-                    """, [allowed_ids] + batch_name_params)
-                else:
-                    cursor.execute(f"""
-                        SELECT DISTINCT p."ID", p."seqnames", p."start", p."end"
-                        FROM "TFBS_position" p
-                        WHERE EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {batch_name_cond}
-                        )
-                    """, batch_name_params)
-            else:
-                offset = int(getattr(request, 'query_params', request.GET).get('start', 0))
-                limit = int(getattr(request, 'query_params', request.GET).get('length', 25))
-                if allowed_ids is not None:
-                    cursor.execute(f"""
-                        SELECT DISTINCT p."ID", p."seqnames", p."start", p."end"
-                        FROM "TFBS_position" p
-                        WHERE p."ID" = ANY(%s)
-                        AND EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {batch_name_cond}
-                        )
-                        OFFSET %s LIMIT %s
-                    """, [allowed_ids] + batch_name_params + [offset, limit])
-                else:
-                    cursor.execute(f"""
-                        SELECT DISTINCT p."ID", p."seqnames", p."start", p."end"
-                        FROM "TFBS_position" p
-                        WHERE EXISTS (
-                            SELECT 1 FROM "TFBS_name" n
-                            WHERE n."ID" = p."ID"
-                            AND {batch_name_cond}
-                        )
-                        OFFSET %s LIMIT %s
-                    """, batch_name_params + [offset, limit])
-
-            columns = [col[0] for col in cursor.description]
-            raw_results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-            seen = set()
-            results = []
-            for row in raw_results:
-                key = (row['seqnames'], row['start'], row['end'])
-                if key not in seen:
-                    seen.add(key)
-                    results.append(row)
-            return results, total_count
-
+        window = None if no_pagination else _page_window(request)
+        # Summed per TF, so a region bound by two of the names counts twice.
+        count = _tf_name_count(db_alias, tf_names, tfbs_type)
+        ids_sql, ids_params = _tf_name_ids_sql(tf_names, tfbs_type)
+        return _regions_for_ids_sql(db_alias, ids_sql, ids_params, window), count
     except Exception as e:
         print(f"Database error in batch_search_by_tf_name: {str(e)}")
         raise
@@ -1484,163 +1356,43 @@ def batch_search_by_location(db_alias, locations, request=None, no_pagination=Fa
         return joint_search(db_alias, cell_line=cell_line, locations=locations,
                             request=request, no_pagination=no_pagination)
 
-    allowed_ids = None
-
-    print(locations)
     try:
-        with connections[db_alias].cursor() as cursor:
-            # Get pagination parameters if not no_pagination
-            if not no_pagination and request:
-                offset = int(getattr(request, 'query_params', request.GET).get('start', 0))
-                limit = int(getattr(request, 'query_params', request.GET).get('length', 25))
-            else:
-                offset = 0
-                limit = 25
-
-            # Separate chromosome-only and region searches
-            chr_only_searches = []
-            region_searches = []
-
-            for chromosome, start, end in locations:
-                if start is None or end is None:
-                    chr_only_searches.append(chromosome)
-                else:
-                    region_searches.append((chromosome, start, end))
-
-            # Get total count
-            total_count = 0
-
-            # Count chromosome-only searches
-            if chr_only_searches:
-                chr_placeholders = ','.join(['%s'] * len(chr_only_searches))
-                if allowed_ids is not None:
-                    cursor.execute(f"""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" IN ({chr_placeholders}) AND "ID" = ANY(%s)
-                    """, chr_only_searches + [allowed_ids])
-                else:
-                    cursor.execute(f"""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" IN ({chr_placeholders})
-                    """, chr_only_searches)
-                chr_count = cursor.fetchone()[0]
-                total_count += chr_count
-
-            # Count region searches
-            for chromosome, start, end in region_searches:
-                if allowed_ids is not None:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s AND "ID" = ANY(%s)
-                    """, [chromosome, start, end, allowed_ids])
-                else:
-                    cursor.execute("""
-                        SELECT COUNT(*)
-                        FROM "TFBS_position"
-                        WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                    """, [chromosome, start, end])
-                region_count = cursor.fetchone()[0]
-                total_count += region_count
-
-            # Get results
-            all_results = []
-
-            # Handle chromosome-only searches
-            if chr_only_searches:
-                chr_placeholders = ','.join(['%s'] * len(chr_only_searches))
-                if no_pagination:
-                    if allowed_ids is not None:
-                        cursor.execute(f"""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" IN ({chr_placeholders}) AND "ID" = ANY(%s)
-                            ORDER BY "seqnames", "start"
-                        """, chr_only_searches + [allowed_ids])
-                    else:
-                        cursor.execute(f"""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" IN ({chr_placeholders})
-                            ORDER BY "seqnames", "start"
-                        """, chr_only_searches)
-                else:
-                    if allowed_ids is not None:
-                        cursor.execute(f"""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" IN ({chr_placeholders}) AND "ID" = ANY(%s)
-                            ORDER BY "seqnames", "start"
-                            OFFSET %s LIMIT %s
-                        """, chr_only_searches + [allowed_ids, offset, limit])
-                    else:
-                        cursor.execute(f"""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" IN ({chr_placeholders})
-                            ORDER BY "seqnames", "start"
-                            OFFSET %s LIMIT %s
-                        """, chr_only_searches + [offset, limit])
-
-                columns = [col[0] for col in cursor.description]
-                chr_results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-                all_results.extend(chr_results)
-
-            # Handle region searches
-            for chromosome, start, end in region_searches:
-                if no_pagination:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                        """, [chromosome, start, end, allowed_ids])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            ORDER BY "start"
-                        """, [chromosome, start, end])
-                else:
-                    if allowed_ids is not None:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s AND "ID" = ANY(%s)
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, start, end, allowed_ids, offset, limit])
-                    else:
-                        cursor.execute("""
-                            SELECT "ID", "seqnames", "start", "end"
-                            FROM "TFBS_position"
-                            WHERE "seqnames" = %s AND "start" >= %s AND "end" <= %s
-                            ORDER BY "start"
-                            OFFSET %s LIMIT %s
-                        """, [chromosome, start, end, offset, limit])
-                
-                columns = [col[0] for col in cursor.description]
-                region_results = [dict(zip(columns, row)) for row in cursor.fetchall()]
-                all_results.extend(region_results)
-            
-            # Remove duplicates from combined results
-            seen = set()
-            results = []
-            for row in all_results:
-                key = (row['seqnames'], row['start'], row['end'])
-                if key not in seen:
-                    seen.add(key)
-                    results.append(row)
-            
-            return results, total_count
-            
+        window = None if no_pagination else _page_window(request)
+        total_count = 0
+        all_results = []
+        # Each location is counted and paged on its own, as before.
+        for chromosome, start, end in locations:
+            total_count += _location_count(db_alias, chromosome, start, end)
+            all_results.extend(_location_rows(db_alias, chromosome, start, end, window))
+        return _unique_by_coordinates(all_results), total_count
     except Exception as e:
         print(f"Database error in batch_search_by_location: {str(e)}")
         raise
+
+def _about_breakdown(key):
+    """
+    Rows of an About page table: one per source database or assay, with the
+    number of regions it contributes in each species ('' where it has none).
+    Ordered by the human figure, then the mouse one.
+    """
+    per_species = {}
+    for species in ('human', 'mouse'):
+        stats = load_database_stats(species)
+        per_species[species] = (
+            {item['label']: item['value'] for item in stats[key]} if stats else {})
+
+    labels = set(per_species['human']) | set(per_species['mouse'])
+    rows = [{
+        'label': label,
+        'human': per_species['human'].get(label),
+        'mouse': per_species['mouse'].get(label),
+    } for label in labels]
+    rows.sort(key=lambda row: (-(row['human'] or 0), -(row['mouse'] or 0)))
+    for row in rows:
+        for species in ('human', 'mouse'):
+            row[species] = f"{row[species]:,}" if row[species] else ''
+    return rows
+
 
 def about(request):
     """
@@ -1665,7 +1417,11 @@ def about(request):
             'assays_list': ', '.join(s['label'] for s in stats['by_assay']),
         })
 
-    return render(request, 'pages/about.html', {'summary': summary})
+    return render(request, 'pages/about.html', {
+        'summary': summary,
+        'source_rows': _about_breakdown('by_source'),
+        'assay_rows': _about_breakdown('by_assay'),
+    })
 
 
 def download_tf_list(request):
@@ -1903,7 +1659,6 @@ def parse_batch_file(file_content):
                     # It's a plain text query
                     queries.append(clean_line)
     
-    print(queries)
     return queries
 
 def download_batch_results(request):
@@ -1940,15 +1695,15 @@ def download_batch_results(request):
         sources, source_params = [], []
         if tf_names:
             if cell_line:
-                sql, params = joint_region_ids_sql(tf_names, cell_line, tfbs_type)
+                sql, params = joint_region_ids_sql(db_alias, tf_names, cell_line, tfbs_type)
             else:
                 sql, params = _tf_name_ids_sql(tf_names, tfbs_type)
             sources.append(sql)
             source_params += params
         if locations:
             if cell_line:
-                sql, params = joint_region_ids_sql(None, cell_line, tfbs_type)
-                sql, params = _restrict_ids_to_locations(sql, params, locations)
+                sql, params = _joint_ids_in_locations_sql(
+                    db_alias, locations, cell_line, tfbs_type)
             else:
                 sql, params = _locations_ids_sql(locations)
             sources.append(sql)
@@ -1957,8 +1712,8 @@ def download_batch_results(request):
         if not sources:
             return HttpResponse("No batch search data available", status=400)
 
-        return _stream_download_csv(
-            db_alias, '\nUNION\n'.join(sources), source_params,
+        return serve_region_csv(
+            request, db_alias, '\nUNION\n'.join(sources), source_params,
             'batch_search_results.csv',
         )
 
@@ -2043,6 +1798,344 @@ def get_all_cell_tissues(request):
         'success': True,
         'cell_tissues': _cell_tissue_cache[species],
     })
+
+# ---------------------------------------------------------------------------
+# Public REST API (/api/v1/)
+#
+# A small, documented surface for programmatic access: query binding regions by
+# genomic interval, transcription factor, cell line or tissue, and assay type.
+#
+# Filters are composed through joint_region_ids_sql, the same path the website
+# search uses, so the API cannot drift back to matching a TF in one cell line
+# against a region seen in another.
+# ---------------------------------------------------------------------------
+
+API_VERSION = 'v1'
+
+# Mirrors UniBind's convention, which this API is modelled on.
+API_DEFAULT_PAGE_SIZE = 100
+API_MAX_PAGE_SIZE = 1000
+
+API_SPECIES = ('human', 'mouse')
+API_TFBS_TYPES = ('all', 'chip', 'predicted')
+
+# chr1:10,000-20,000 and chr1,10000,20000 are both accepted.
+API_REGION_RE = re.compile(
+    r'^(?P<chr>chr[0-9XYM]+)[:,\s]+(?P<start>[\d,]+)[-,\s]+(?P<end>[\d,]+)$',
+    re.IGNORECASE)
+
+
+class ApiError(Exception):
+    """A bad request, reported to the caller as JSON rather than a traceback."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _api_error(exc):
+    return JsonResponse({'error': exc.message}, status=exc.status)
+
+
+def _api_species(request):
+    species = (request.GET.get('species') or 'human').lower()
+    if species not in API_SPECIES:
+        raise ApiError(f"unknown species '{species}'; expected one of "
+                       f"{', '.join(API_SPECIES)}")
+    return species
+
+
+def _api_pagination(request):
+    try:
+        page = int(request.GET.get('page', 1))
+        page_size = int(request.GET.get('page_size', API_DEFAULT_PAGE_SIZE))
+    except ValueError:
+        raise ApiError('page and page_size must be whole numbers')
+    if page < 1:
+        raise ApiError('page starts at 1')
+    if page_size < 1:
+        raise ApiError('page_size must be at least 1')
+    if page_size > API_MAX_PAGE_SIZE:
+        raise ApiError(f'page_size may not exceed {API_MAX_PAGE_SIZE}')
+    return page, page_size
+
+
+def _api_region(request):
+    """Parse the optional genomic interval into (chr, start, end)."""
+    raw = (request.GET.get('region') or '').strip()
+    if raw:
+        match = API_REGION_RE.match(raw)
+        if not match:
+            raise ApiError("region should look like 'chr1:10000-20000'")
+        return (match.group('chr').lower().replace('chrx', 'chrX').replace('chry', 'chrY'),
+                int(match.group('start').replace(',', '')),
+                int(match.group('end').replace(',', '')))
+
+    chrom = (request.GET.get('chr') or '').strip()
+    if not chrom:
+        return None
+    start, end = request.GET.get('start'), request.GET.get('end')
+    if start is None or end is None:
+        raise ApiError('chr needs both start and end; or use region=chr1:10000-20000')
+    try:
+        start, end = int(start), int(end)
+    except ValueError:
+        raise ApiError('start and end must be whole numbers')
+    if start > end:
+        raise ApiError('start must not be greater than end')
+    return chrom, start, end
+
+
+def _site_url(path):
+    """
+    Full public URL for a path on this site.
+
+    Built from settings.SITE_URL rather than the request: behind the reverse
+    proxy a request carries the internal host it was forwarded to, and a link
+    to that is no use to the caller.
+    """
+    return settings.SITE_URL + path
+
+
+def _api_page_url(request, page):
+    """Absolute URL for another page of the same query, or None."""
+    if page is None:
+        return None
+    params = request.GET.copy()
+    params['page'] = page
+    return _site_url(f'{request.path}?{params.urlencode()}')
+
+
+def api_root(request):
+    """Machine-readable index of the API."""
+    base = _site_url(f'/api/{API_VERSION}/')
+    return JsonResponse({
+        'version': API_VERSION,
+        'documentation': _site_url('/api/docs/'),
+        'endpoints': {
+            'regions': base + 'regions/',
+            'transcription_factors': base + 'tfs/',
+            'cell_types': base + 'cell-types/',
+            'species': base + 'species/',
+        },
+        'notes': [
+            'All responses are JSON.',
+            f'Pages hold {API_DEFAULT_PAGE_SIZE} records by default, '
+            f'{API_MAX_PAGE_SIZE} at most.',
+            'Filters combine: a TF and a cell type must be satisfied by the '
+            'same piece of evidence, not merely by the same region.',
+        ],
+    }, json_dumps_params={'indent': 2})
+
+
+def api_species(request):
+    """The assemblies held, with their headline figures."""
+    results = []
+    for species in API_SPECIES:
+        stats = load_database_stats(species)
+        totals = (stats or {}).get('totals', {})
+        results.append({
+            'species': species,
+            'assembly': GENOME_BUILD.get(species),
+            'regions': totals.get('regions'),
+            'transcription_factors': totals.get('tfs'),
+            'cell_types': totals.get('cell_tissues'),
+        })
+    return JsonResponse({'count': len(results), 'results': results},
+                        json_dumps_params={'indent': 2})
+
+
+def api_tfs(request):
+    """Transcription factors available for a species, with region counts."""
+    try:
+        species = _api_species(request)
+        page, page_size = _api_pagination(request)
+    except ApiError as exc:
+        return _api_error(exc)
+
+    search = (request.GET.get('search') or '').strip()
+    where, params = ['"tfbs" <> %s'], ['UNKNOWN']
+    if search:
+        where.append('"tfbs" ILIKE %s')
+        params.append(f'%{search}%')
+    clause = ' AND '.join(where)
+
+    with connections[species].cursor() as cursor:
+        cursor.execute(f'SELECT count(*) FROM "tfbs_name_counts" WHERE {clause}', params)
+        count = cursor.fetchone()[0]
+        cursor.execute(
+            f'''SELECT "tfbs", "all_count", "tfbs_count", "predicted_tfbs_count"
+                FROM "tfbs_name_counts" WHERE {clause}
+                ORDER BY "tfbs" OFFSET %s LIMIT %s''',
+            params + [(page - 1) * page_size, page_size])
+        results = [{
+            'name': name,
+            'regions': total,
+            'regions_chip_seq': chip,
+            'regions_predicted': predicted,
+        } for name, total, chip, predicted in cursor.fetchall()]
+
+    return _api_paginated(request, count, page, page_size, results, species=species)
+
+
+def api_cell_types(request):
+    """Cell lines and tissues available for a species."""
+    try:
+        species = _api_species(request)
+        page, page_size = _api_pagination(request)
+    except ApiError as exc:
+        return _api_error(exc)
+
+    search = (request.GET.get('search') or '').strip()
+    placeholders = ','.join(['%s'] * len(PLACEHOLDER_CELL_LABELS))
+    where = [f'"cell_label" NOT IN ({placeholders})']
+    params = list(PLACEHOLDER_CELL_LABELS)
+    if search:
+        where.append('"cell_label" ILIKE %s')
+        params.append(f'%{search}%')
+    clause = ' AND '.join(where)
+
+    with connections[species].cursor() as cursor:
+        cursor.execute(f'SELECT count(*) FROM "cell_dictionary" WHERE {clause}', params)
+        count = cursor.fetchone()[0]
+        cursor.execute(
+            f'''SELECT "cell_label", "cell_class", "tissue"
+                FROM "cell_dictionary" WHERE {clause}
+                ORDER BY "cell_label" OFFSET %s LIMIT %s''',
+            params + [(page - 1) * page_size, page_size])
+        results = [{'name': label, 'class': cell_class, 'tissue': tissue}
+                   for label, cell_class, tissue in cursor.fetchall()]
+
+    return _api_paginated(request, count, page, page_size, results, species=species)
+
+
+def api_regions(request):
+    """
+    Binding regions matching any combination of interval, TF, cell type and
+    assay.  At least one filter is required -- the table has tens of millions
+    of rows and an unfiltered scan helps nobody.
+    """
+    try:
+        species = _api_species(request)
+        page, page_size = _api_pagination(request)
+        interval = _api_region(request)
+    except ApiError as exc:
+        return _api_error(exc)
+
+    tf = (request.GET.get('tf') or '').strip() or None
+    cell_type = (request.GET.get('cell_type') or '').strip() or None
+    tfbs_type = (request.GET.get('tfbs_type') or 'all').lower()
+
+    if tfbs_type not in API_TFBS_TYPES:
+        return _api_error(ApiError(f"unknown tfbs_type '{tfbs_type}'; expected one of "
+                                   f"{', '.join(API_TFBS_TYPES)}"))
+    if not any((interval, tf, cell_type)):
+        return _api_error(ApiError(
+            'supply at least one of: region (or chr/start/end), tf, cell_type'))
+
+    locations = [interval] if interval else None
+    window = ((page - 1) * page_size, page_size)
+
+    try:
+        # The same choice of path the website's search makes: with a cell type
+        # the filters have to hold on one piece of evidence, which only
+        # tf_evidence can say; a TF on its own is answered from TFBS_name,
+        # which is much the faster for the factors with millions of regions.
+        id_range = _locations_id_range(species, locations) if locations else None
+        if locations and id_range is None:
+            ids_sql, ids_params = NO_REGION_IDS_SQL, []
+        elif tf and not cell_type:
+            ids_sql, ids_params = _tf_name_ids_sql([tf], tfbs_type)
+            if id_range:
+                ids_sql = (f'SELECT "ID" FROM ({ids_sql}) t '
+                           f'WHERE "ID" BETWEEN %s AND %s')
+                ids_params = ids_params + list(id_range)
+        elif tf or cell_type or tfbs_type != 'all':
+            ids_sql, ids_params = joint_region_ids_sql(
+                species, [tf] if tf else None, cell_type, tfbs_type, id_range=id_range)
+        else:
+            ids_sql, ids_params = None, []
+
+        if locations:
+            condition, condition_params = _locations_condition(locations, 'q')
+            if ids_sql is None:
+                ids_sql = (f'SELECT q."ID" FROM "TFBS_position" q WHERE {condition} '
+                           f'AND {_not_duplicate('q."ID"')}')
+                ids_params = condition_params
+            else:
+                ids_sql = (f'SELECT q."ID" FROM "TFBS_position" q '
+                           f'WHERE q."ID" IN ({ids_sql}) AND {condition}')
+                ids_params = list(ids_params) + condition_params
+
+        count = _cached_count(species, f'SELECT count(*) FROM ({ids_sql}) ids', ids_params)
+
+        with connections[species].cursor() as cursor:
+            cursor.execute(
+                f'SELECT "ID" FROM ({ids_sql}) src ORDER BY "ID" OFFSET %s LIMIT %s',
+                list(ids_params) + list(window))
+            ids = [row[0] for row in cursor.fetchall()]
+            cursor.execute(
+                '''SELECT p."seqnames", p."start", p."end", p."ID",
+                          c."confident_score", i."importance_score"
+                   FROM "TFBS_position" p
+                   LEFT JOIN "tfbs_confident_score"  c ON c."id" = p."ID"
+                   LEFT JOIN "tfbs_importance_score" i ON i."id" = p."ID"
+                   WHERE p."ID" = ANY(%s)
+                   ORDER BY p."ID"''', [ids])
+            results = [{
+                'id': region_id,
+                'chr': seqnames,
+                'start': start,
+                'end': end,
+                'confident_score': confident,
+                'important_score': important,
+                'details_url': _site_url(
+                    f'/tfbs-details/{region_id}/?species={species}'),
+            } for seqnames, start, end, region_id, confident, important
+                in cursor.fetchall()]
+    except DatabaseError as exc:
+        # An enum the caller invented (a chromosome that does not exist, say)
+        # reaches Postgres as a cast error; report it as a bad request.
+        return _api_error(ApiError(str(exc).splitlines()[0]))
+
+    return _api_paginated(request, count, page, page_size, results,
+                          species=species, filters={
+                              'region': f'{interval[0]}:{interval[1]}-{interval[2]}' if interval else None,
+                              'tf': tf,
+                              'cell_type': cell_type,
+                              'tfbs_type': tfbs_type,
+                          })
+
+
+def _api_paginated(request, count, page, page_size, results, species=None, filters=None):
+    pages = max(1, -(-count // page_size))
+    body = {
+        'count': count,
+        'page': page,
+        'page_size': page_size,
+        'pages': pages,
+        'next': _api_page_url(request, page + 1) if page < pages else None,
+        'previous': _api_page_url(request, page - 1) if page > 1 else None,
+        'results': results,
+    }
+    if species:
+        body['species'] = species
+    if filters:
+        body['filters'] = {k: v for k, v in filters.items() if v is not None}
+    return JsonResponse(body, json_dumps_params={'indent': 2})
+
+
+def api_docs(request):
+    """Human-readable API documentation."""
+    return render(request, 'pages/api_docs.html', {
+        'site_url': settings.SITE_URL,
+        'default_page_size': API_DEFAULT_PAGE_SIZE,
+        'max_page_size': API_MAX_PAGE_SIZE,
+        'species': API_SPECIES,
+        'tfbs_types': API_TFBS_TYPES,
+    })
+
 
 def get_proportion_info(tfbs_names, predicted_tfbs, cell_tissue_info, species='human'):
     """

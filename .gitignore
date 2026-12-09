@@ -1,2 +1,5 @@
 staticfiles/documents/cell_lines_ID_human/266-6.csv
 *.csv
+
+# CSV downloads built on demand (home/downloads.py)
+download_cache/

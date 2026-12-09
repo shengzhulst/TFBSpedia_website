@@ -132,6 +132,9 @@ fi
 
 echo "=== rebuilding the download indexes ==="
 psql -U postgres -d "$DB" -f "$PROJECT/instruction/sql_index_for_downloads.sql"
+psql -U postgres -d "$DB" -f "$PROJECT/instruction/sql_index_for_search.sql"
+psql -U postgres -d "$DB" -f "$PROJECT/instruction/sql_index_for_cell_search.sql"
+psql -U postgres -d "$DB" -f "$PROJECT/instruction/sql_duplicate_regions.sql"
 
 echo "=== updating planner statistics ==="
 psql -U postgres -d "$DB" -c "ANALYZE;"
@@ -145,3 +148,7 @@ echo "=== refreshing the home page statistics ==="
 echo
 echo "$SPECIES done. Restart the site to pick up the refreshed statistics:"
 echo "  cd $PROJECT && $PYTHON manage.py runserver 8000"
+
+# Totals and CSV files worked out from the old data must not be served again.
+rm -rf "$PROJECT/download_cache"
+echo "Done.  Restart gunicorn so its workers forget cached totals."
