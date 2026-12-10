@@ -1,0 +1,9 @@
+track name="TFBSpedia example" description="Example regions (hg38)"
+chr1	1000000	1010000	region_1
+chr2	47400000	47410000	region_2
+chr6	31160000	31170000	region_3
+chr8	127735000	127742000	MYC_locus
+chr11	5225000	5230000	HBB_locus
+chr17	7665000	7690000	TP53_locus
+chr19	44905000	44910000	APOE_locus
+chrX	73820000	73830000	XIST_locus

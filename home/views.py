@@ -11,6 +11,7 @@ from django.http import HttpResponse
 from django.contrib import messages
 from django.urls import reverse
 from .downloads import serve_region_csv
+from . import tf_summary
 from django.http import JsonResponse
 import os
 
@@ -470,14 +471,28 @@ def index(request):
         'benchmark_url': '/benchmark-info/',
         'genome_browser_url': '/genome-browser/',
         'database_stats': database_stats,
+        'database_overview': load_database_overview(),
+        'example_files': EXAMPLE_FILES,
     }
     return render(request, 'pages/index.html', context)
 
 def search_results(request):
-    query = request.GET.get('query', '')
+    query = request.GET.get('query', '').strip()
     species = request.GET.get('species', 'human')
     cell_line = request.GET.get('cell_line', '')
     tfbs_type = request.GET.get('tfbs_type', '') or 'all'
+
+    # A TF search opens with a summary of that TF: motif, counts, where its
+    # regions lie.  It describes the TF across the whole database, whatever
+    # cell line or TFBS type the results below are narrowed to.
+    summary = None
+    if query and not is_genomic_location(query):
+        db_alias = 'human' if species == 'human' else 'mouse'
+        try:
+            summary = tf_summary.summary_for(
+                db_alias, query, _resolve_tf_ids(db_alias, [query]))
+        except Exception as exc:          # the summary must never break a search
+            print(f'[tf summary] {query!r}: {exc}')
 
     # Just prepare the context for the template,
     # actual data will be loaded via AJAX from the API
@@ -486,6 +501,7 @@ def search_results(request):
         'species': species,
         'cell_line': cell_line,
         'tfbs_type': tfbs_type,
+        'tf_summary': summary,
         'columns': [
             {'name': 'Chromosome', 'key': 'seqnames'},
             {'name': 'Start', 'key': 'start'},
@@ -680,7 +696,10 @@ def download_results(request):
 
     db_alias = 'human' if species == 'human' else 'mouse'
 
-    if cell_line:
+    if (is_genomic_location(query)
+            and parse_genomic_location(query)[0] not in _known_chromosomes(db_alias)):
+        ids_sql, ids_params = NO_REGION_IDS_SQL, []
+    elif cell_line:
         # Cell line selected: the TF, the cell line and the assay all have to
         # hold on the same evidence row, which only tf_evidence can express.
         if is_genomic_location(query):
@@ -1216,25 +1235,43 @@ def gather_information_chr_start_end(pk, species='human'):
             return {'chr': None, 'start': None, 'end': None}
 
 # Helper functions
+# chr1 ... chr22, chrX, chrY, chrM, alone or followed by ",start,end".
+GENOMIC_LOCATION_RE = re.compile(r'^chr(\d+|[XYM])(,\d+,\d+)?$', re.IGNORECASE)
+
+
 def is_genomic_location(query):
-    # Check for full genomic location (chrN,start,end)
-    pattern = r'^chr\d+,\d+,\d+$'
-    if bool(re.match(pattern, query)):
-        return True
-    # Check for chromosome-only query (chrN)
-    pattern_chr = r'^chr\d+$'
-    return bool(re.match(pattern_chr, query))
+    return bool(GENOMIC_LOCATION_RE.match(query.strip()))
+
+
+def _chromosome_name(name):
+    """'CHRx' -> 'chrX': the spelling the database uses."""
+    return 'chr' + name.strip()[3:].upper()
+
 
 def parse_genomic_location(query):
+    query = query.strip()
     if ',' in query:
         parts = query.split(',')
-        chromosome = parts[0]
-        start = int(parts[1])
-        end = int(parts[2])
-        return chromosome, start, end
-    else:
-        # For chromosome-only queries
-        return query, None, None
+        return _chromosome_name(parts[0]), int(parts[1]), int(parts[2])
+    # For chromosome-only queries
+    return _chromosome_name(query), None, None
+
+
+def _known_chromosomes(db_alias):
+    """
+    Chromosomes the database has regions on.  "seqnames" is an enum, and
+    comparing it with a name outside the enum (chr23, or chrY in a database
+    without it) is an SQL error rather than an empty answer -- so locations are
+    checked against this first.
+    """
+    return set(_cached_query(
+        db_alias,
+        'SELECT array_agg(v::text) FROM unnest(enum_range(NULL::chromosome)) v', [])[0])
+
+
+def _known_locations(db_alias, locations):
+    known = _known_chromosomes(db_alias)
+    return [location for location in locations if location[0] in known]
 
 def _location_rows(db_alias, chromosome, start, end, window=None):
     """
@@ -1290,6 +1327,9 @@ def _tf_name_count(db_alias, tf_names, tfbs_type):
 
 
 def search_by_location(db_alias, chromosome, start, end, request, no_pagination=False, cell_line=None):
+    if chromosome not in _known_chromosomes(db_alias):
+        return [], 0
+
     if cell_line:
         return joint_search(db_alias, cell_line=cell_line,
                             locations=[(chromosome, start, end)],
@@ -1349,6 +1389,7 @@ def batch_search_by_location(db_alias, locations, request=None, no_pagination=Fa
     Batch search for multiple genomic locations using the same pattern as search_by_location.
     locations: list of tuples [(chromosome, start, end), ...]
     """
+    locations = _known_locations(db_alias, locations)
     if not locations:
         return [], 0
 
@@ -1615,51 +1656,115 @@ class BatchTFBSViewSet(viewsets.ViewSet):
                 'details': error_details if settings.DEBUG else "See server logs for details"
             }, status=status.HTTP_200_OK)  # Return 200 so DataTables can display the error
 
+# Lines a BED file may carry that are not intervals.
+BED_SKIP_PREFIXES = ('#', 'track', 'browser')
+BED_HEADER_WORDS = {'chrom', 'chr', 'chromosome', 'seqnames', 'seqname'}
+
+
+def _bed_location(fields):
+    """
+    'chr,start,end' for a BED line already split into fields, or None when the
+    line is not an interval.  Only the first three columns are read, so BED3 to
+    BED12 (and narrowPeak / broadPeak) all work.
+    """
+    if len(fields) < 3 or not fields[1].isdigit() or not fields[2].isdigit():
+        return None
+    location = f'{fields[0]},{fields[1]},{fields[2]}'
+    return location if is_genomic_location(location) else None
+
+
 def parse_batch_file(file_content):
     """
-    Parse uploaded file content to extract search queries.
-    Supports both CSV and plain text formats.
+    Search terms from an uploaded file, one per line:
+
+      * a TF name                      CTCF
+      * a region, the site's own form  chr1,10000,20000
+      * a region as a BED line         chr1<TAB>10000<TAB>20000[<TAB>more columns]
+      * a CSV / TSV row                its first column is used
+
+    Blank lines, '#' comments and BED 'track' / 'browser' / header lines are
+    skipped.
     """
     queries = []
-    
-    # Remove UTF-8 BOM if present
-    if file_content.startswith('\ufeff'):
-        file_content = file_content[1:]
-    
-    lines = file_content.strip().split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if not line or line.startswith('#'):  # Skip empty lines and comments
+
+    for line in file_content.replace('\ufeff', '').splitlines():
+        line = line.strip().rstrip(',').strip()
+        if not line or line.lower().startswith(BED_SKIP_PREFIXES):
             continue
-        
-        # Clean up the line (remove any remaining BOM or special characters)
-        if line:
-            # Remove any leading/trailing whitespace and special characters
-            clean_line = line.strip()
-            # Remove any remaining BOM characters
-            if clean_line.startswith('\ufeff'):
-                clean_line = clean_line[1:].strip()
-            
-            # Remove trailing commas
-            clean_line = clean_line.rstrip(',')
-            
-            if clean_line:  # Only process non-empty lines
-                # Check if this is a genomic location first (after cleaning)
-                if is_genomic_location(clean_line):
-                    # It's a genomic location, use as-is
-                    queries.append(clean_line)
-                elif ',' in clean_line:
-                    # It's CSV format, take first column
-                    parts = clean_line.split(',')
-                    csv_query = parts[0].strip()
-                    if csv_query:
-                        queries.append(csv_query)
-                else:
-                    # It's a plain text query
-                    queries.append(clean_line)
-    
+
+        if is_genomic_location(line):
+            queries.append(line)
+            continue
+
+        # BED: columns separated by tabs (or runs of spaces).
+        fields = line.split('\t') if '\t' in line else line.split()
+        fields = [field.strip() for field in fields]
+        if len(fields) >= 3:
+            if fields[0].lower() in BED_HEADER_WORDS:
+                continue
+            location = _bed_location(fields)
+            if location:
+                queries.append(location)
+                continue
+            if fields[1].isdigit() and fields[2].isdigit():
+                continue      # an interval on a contig the site has no data for
+
+        # CSV / TSV: the first column is the search term.
+        first = re.split(r'[,\t]', line)[0].strip()
+        if first:
+            queries.append(first)
+
     return queries
+
+
+# Example upload files offered on the home page: name -> (label, description).
+# The files live in staticfiles/documents/examples/.
+EXAMPLE_FILES = [
+    {'name': 'example_tf_names.txt', 'label': 'TF names (.txt)',
+     'note': '5 transcription factors, one per line'},
+    {'name': 'example_regions.bed', 'label': 'Regions (.bed)',
+     'note': '8 genomic intervals in BED format'},
+    {'name': 'example_mixed.csv', 'label': 'TF names and regions (.csv)',
+     'note': 'both kinds of search term in one file'},
+]
+EXAMPLE_DIR = os.path.join('staticfiles', 'documents', 'examples')
+
+
+def download_example(request, name):
+    """One of the example upload files, as a download."""
+    if name not in {example['name'] for example in EXAMPLE_FILES}:
+        return HttpResponse('No such example file', status=404)
+    try:
+        with open(os.path.join(EXAMPLE_DIR, name), 'rb') as f:
+            content = f.read()
+    except OSError:
+        return HttpResponse('No such example file', status=404)
+    response = HttpResponse(content, content_type='text/plain; charset=utf-8')
+    response['Content-Disposition'] = f'attachment; filename="{name}"'
+    return response
+
+
+_database_overview_cache = {}
+
+
+def load_database_overview():
+    """
+    The source x assay overview drawn at the top of the home page's "Database at
+    a glance" (staticfiles/documents/database_overview.json).  Unlike the other
+    statistics these are counts of experiments and annotation sets, which the
+    database does not hold, so the file is maintained by hand.
+    """
+    if 'data' not in _database_overview_cache:
+        path = os.path.join('staticfiles', 'documents', 'database_overview.json')
+        data = None
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError) as exc:
+            print(f'[overview] could not read {path}: {exc}')
+        _database_overview_cache['data'] = data
+    return _database_overview_cache['data']
+
 
 def download_batch_results(request):
     """
@@ -1689,6 +1794,7 @@ def download_batch_results(request):
                 locations.append(parse_genomic_location(query))
             else:
                 tf_names.append(query)
+        locations = _known_locations(db_alias, locations)
 
         # One UNION-ed source so both kinds of query stream out of a single
         # ID-ordered scan, with regions matched twice emitted once.

@@ -20,6 +20,7 @@ urlpatterns = [
     path('evaluation-metrics/', views.evaluation_metrics, name='evaluation_metrics'),
     path('about/', views.about, name='about'),
     path('downloads/tf-list/', views.download_tf_list, name='download_tf_list'),
+    path('downloads/example/<str:name>', views.download_example, name='download_example'),
     path('api/tf-names/', views.get_all_tf_names, name='get_all_tf_names'),
     path('api/cell-tissues/', views.get_all_cell_tissues, name='get_all_cell_tissues'),
 

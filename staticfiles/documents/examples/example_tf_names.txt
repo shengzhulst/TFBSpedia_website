@@ -1,0 +1,6 @@
+# TFBSpedia example: one transcription factor per line
+CTCF
+FOXP3
+GATA1
+SOX2
+MYC

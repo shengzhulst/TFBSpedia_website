@@ -137,6 +137,10 @@
             </form>
         </div>
 
+        {% if tf_summary %}
+            {% include "includes/tf_summary.html" %}
+        {% endif %}
+
         <div class="search-info">
             <h2>Search Results for "{{ query }}" in {{ species|title }} database{% if cell_line %} — Cell line: {{ cell_line }}{% endif %}{% if tfbs_type and tfbs_type != 'all' %} — TFBS type: {% if tfbs_type == 'chip' %}TFBS (ChIP-seq){% elif tfbs_type == 'predicted' %}Predicted TFBS{% endif %}{% endif %}</h2>
             <p id="results-count">Loading results...</p>

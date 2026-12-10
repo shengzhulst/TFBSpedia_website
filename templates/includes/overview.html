@@ -1,0 +1,354 @@
+{% comment %}
+The overview panel at the top of the home page's "Database at a glance":
+experiments per source and assay for both species, and the annotation sets
+each region is compared with.
+
+Numbers: staticfiles/documents/database_overview.json (edited by hand -- the
+database does not hold experiment counts); the region totals in the band come
+from database_stats_{species}.json.  Drawn into #db-overview.
+
+Interaction: numbers count up when the panel first scrolls into view; pointing
+at a cell highlights its source and assay and shows what it is.
+{% endcomment %}
+<style>
+    .ov {
+        --ov-frame: #7c5ce6;
+        --ov-chip: #e3e5ea;
+        --ov-panel: #f3f4f6;
+        --ov-line: #d5d7dc;
+        --chip-seq: #2f4858;
+        --atac-seq: #2f7d72;
+        --dnase-seq: #a83a3a;
+        background: var(--ov-frame);
+        border: 5px solid var(--ov-frame);
+        border-radius: 16px;
+        margin: 12px 0 22px;
+        color: #0b0b0b;
+    }
+    .ov-band {
+        display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+        gap: 6px 28px; padding: 9px 22px 12px; color: #ffffff;
+    }
+    .ov-brand { font-size: 23px; font-weight: bold; }
+    .ov-total { font-size: 16px; }
+    .ov-total b { font-size: 23px; margin-left: 10px; font-variant-numeric: tabular-nums; }
+    .ov-unit { font-size: 16px; }
+    .ov-body {
+        display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 14px;
+        background: #ffffff; border-radius: 11px; padding: 9px;
+    }
+    @media (max-width: 900px) { .ov-body { grid-template-columns: minmax(0, 1fr); } }
+    .ov-panel { background: var(--ov-panel); border-radius: 8px; padding: 8px 8px 10px; overflow-x: auto; }
+
+    .ov table { width: 100%; border-collapse: separate; border-spacing: 5px; table-layout: fixed; }
+    .ov th, .ov td { padding: 0; text-align: center; font-weight: normal; }
+    .ov-species { background: var(--ov-chip); border-radius: 7px; padding: 7px 4px !important; font-size: 18px; font-weight: bold !important; }
+    .ov-assay { border-radius: 6px; padding: 8px 2px !important; font-size: 12.5px; font-weight: bold !important; color: #ffffff; }
+    .ov-assay[data-assay="ChIP-seq"] { background: var(--chip-seq); }
+    .ov-assay[data-assay="ATAC-seq"] { background: var(--atac-seq); }
+    .ov-assay[data-assay="DNase-seq"] { background: var(--dnase-seq); }
+    .ov-source {
+        border: 1px solid #8a8a8a; border-radius: 18px; padding: 9px 6px !important;
+        font-size: 13.5px; white-space: nowrap;
+    }
+    .ov-cell {
+        height: 40px; border: 1px solid var(--ov-line); border-radius: 5px; background: #ffffff;
+        font-size: 20px; font-weight: bold !important; font-variant-numeric: tabular-nums;
+    }
+    .ov-cell.filled { border-color: transparent; cursor: default; }
+    .ov-gap { width: 6px; }
+    .ov-rule td { height: 1px; background: var(--ov-line); }
+    .ov-sum-label { text-align: right !important; padding-right: 8px !important; font-size: 15px; font-weight: bold !important; color: #52514e; }
+    .ov-sum { height: 40px; font-size: 20px; font-variant-numeric: tabular-nums; }
+    .ov-sum[data-assay="ChIP-seq"] { color: var(--chip-seq); }
+    .ov-sum[data-assay="ATAC-seq"] { color: var(--atac-seq); }
+    .ov-sum[data-assay="DNase-seq"] { color: var(--dnase-seq); }
+
+    /* Pointing at a cell: everything outside its row and column steps back. */
+    .ov-matrix.focus .ov-cell.filled:not(.hl),
+    .ov-matrix.focus .ov-source:not(.hl),
+    .ov-matrix.focus .ov-assay:not(.hl),
+    .ov-matrix.focus .ov-sum:not(.hl) { opacity: 0.3; }
+    .ov-matrix .ov-cell, .ov-matrix .ov-source, .ov-matrix .ov-assay, .ov-matrix .ov-sum { transition: opacity 0.12s linear; }
+    .ov-cell.filled.on { outline: 2px solid #0b0b0b; outline-offset: 1px; }
+
+    .ov-annot th.ov-annot-title { text-align: left; font-size: 14px; font-weight: bold; line-height: 1.15; padding-left: 6px; }
+    .ov-annot .ov-species { font-size: 14px; }
+    .ov-annot td { background: #ffffff; height: 34px; font-size: 14px; }
+    .ov-annot tr.ov-row td:first-child { text-align: left; padding-left: 9px; border-radius: 5px 0 0 5px; }
+    .ov-annot tr.ov-row td:last-child { text-align: left; padding-left: 6px; border-radius: 0 5px 5px 0; font-size: 11.5px; color: #52514e; }
+    .ov-annot { border-spacing: 0 5px !important; }
+    .ov-annot tr.ov-row td { border-top: 1px solid var(--ov-line); border-bottom: 1px solid var(--ov-line); }
+    .ov-annot tr.ov-row td:first-child { border-left: 1px solid var(--ov-line); }
+    .ov-annot tr.ov-row td:last-child { border-right: 1px solid var(--ov-line); }
+    .ov-annot td.num { font-weight: bold; font-variant-numeric: tabular-nums; }
+    .ov-annot tr.ov-row:hover td { background: #eef3fb; }
+    .ov-annot tr.flag td { border-color: #c0392b; color: #b3261e; }
+    .ov-annot tr.flag td:last-child { color: #b3261e; }
+    .ov-annot td.none { color: #898781; font-weight: normal; }
+</style>
+<script>
+(function () {
+    var host = document.getElementById('db-overview');
+    var dataNode = document.getElementById('database-overview');
+    if (!host || !dataNode) return;
+    var D = JSON.parse(dataNode.textContent);
+    var statsNode = document.getElementById('database-stats');
+    var STATS = statsNode ? JSON.parse(statsNode.textContent) : {};
+
+    /* Source colours, in the order of the file; text stays near-black on all. */
+    var SOURCE_FILL = ['#f5c97a', '#f0843c', '#fdfbd0', '#6f9f61', '#b5d99c'];
+
+    function el(name, cls, text) {
+        var e = document.createElement(name);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function full(n) { return Number(n).toLocaleString('en-US'); }
+    function shown(value) { return typeof value === 'number' ? full(value) : String(value); }
+
+    /* ---------- band ---------- */
+    var band = el('div', 'ov-band');
+    band.appendChild(el('span', 'ov-brand', 'TFBSpedia'));
+    D.species.forEach(function (sp) {
+        var regions = STATS[sp.key] && STATS[sp.key].totals ? STATS[sp.key].totals.regions : null;
+        if (regions == null) return;
+        var total = el('span', 'ov-total', sp.label);
+        var value = el('b', 'ov-count', (regions / 1e6).toFixed(1) + ' M');
+        value.title = full(regions) + ' regions';
+        total.appendChild(value);
+        band.appendChild(total);
+    });
+    band.appendChild(el('span', 'ov-unit', 'TFBS regions'));
+    host.appendChild(band);
+
+    var body = el('div', 'ov-body');
+    host.appendChild(body);
+
+    /* ---------- sources x assays ---------- */
+    var columns = [];                 /* {species, assay} left to right */
+    D.species.forEach(function (sp) {
+        sp.assays.forEach(function (assay) { columns.push({ species: sp, assay: assay }); });
+    });
+
+    var left = el('div', 'ov-panel');
+    var matrix = el('table', 'ov-matrix');
+    var colgroup = el('colgroup');
+    var first = el('col'); first.style.width = '25%'; colgroup.appendChild(first);
+    D.species.forEach(function (sp, i) {
+        if (i) { var gap = el('col'); gap.style.width = '6px'; colgroup.appendChild(gap); }
+        sp.assays.forEach(function () { colgroup.appendChild(el('col')); });
+    });
+    matrix.appendChild(colgroup);
+
+    function eachColumn(row, makeCell) {
+        D.species.forEach(function (sp, i) {
+            if (i) row.appendChild(el('td', 'ov-gap'));
+            sp.assays.forEach(function (assay) { row.appendChild(makeCell(sp, assay)); });
+        });
+    }
+
+    var head1 = matrix.insertRow();
+    head1.appendChild(el('td'));
+    D.species.forEach(function (sp, i) {
+        if (i) head1.appendChild(el('td', 'ov-gap'));
+        var th = el('th', 'ov-species', sp.label);
+        th.colSpan = sp.assays.length;
+        th.scope = 'colgroup';
+        head1.appendChild(th);
+    });
+    var head2 = matrix.insertRow();
+    head2.appendChild(el('td'));
+    eachColumn(head2, function (sp, assay) {
+        var th = el('th', 'ov-assay', assay);
+        th.scope = 'col';
+        th.dataset.assay = assay;
+        th.dataset.col = sp.key + '|' + assay;
+        return th;
+    });
+
+    D.sources.forEach(function (source, r) {
+        var row = matrix.insertRow();
+        var fill = SOURCE_FILL[r % SOURCE_FILL.length];
+        var label = el('th', 'ov-source', source.label);
+        label.scope = 'row';
+        label.style.background = fill;
+        label.dataset.row = r;
+        label.dataset.tip = source.label + ': ' + source.about;
+        row.appendChild(label);
+        eachColumn(row, function (sp, assay) {
+            var value = (source[sp.key] || {})[assay];
+            var cell = el('td', 'ov-cell');
+            cell.dataset.row = r;
+            cell.dataset.col = sp.key + '|' + assay;
+            if (value != null) {
+                cell.classList.add('filled', 'ov-count');
+                cell.style.background = fill;
+                cell.textContent = shown(value);
+                cell.dataset.tip = source.label + ' · ' + sp.label + ' · ' + assay + ': ' +
+                                   shown(value) + ' experiments';
+            }
+            return cell;
+        });
+    });
+
+    var rule = matrix.insertRow();
+    rule.className = 'ov-rule';
+    var ruleCell = rule.insertCell();
+    ruleCell.colSpan = 1 + columns.length + D.species.length - 1;
+
+    D.totals.forEach(function (total) {
+        var row = matrix.insertRow();
+        var label = el('th', 'ov-sum-label', total.label);
+        label.scope = 'row';
+        row.appendChild(label);
+        eachColumn(row, function (sp, assay) {
+            var value = (total[sp.key] || {})[assay];
+            var cell = el('td', 'ov-sum ov-count', value == null ? '' : shown(value));
+            cell.dataset.assay = assay;
+            cell.dataset.col = sp.key + '|' + assay;
+            if (value != null) {
+                cell.dataset.tip = total.label + ' · ' + sp.label + ' · ' + assay + ': ' + shown(value);
+            }
+            return cell;
+        });
+    });
+    left.appendChild(matrix);
+    body.appendChild(left);
+
+    /* ---------- annotations ---------- */
+    var right = el('div', 'ov-panel');
+    var annot = el('table', 'ov-annot');
+    var group = el('colgroup');
+    ['46%', '17%', '17%', '20%'].forEach(function (w) {
+        var col = el('col'); col.style.width = w; group.appendChild(col);
+    });
+    annot.appendChild(group);
+    var annotHead = annot.insertRow();
+    var title = el('th', 'ov-annot-title', 'Functional annotation');
+    annotHead.appendChild(title);
+    D.species.forEach(function (sp) {
+        var th = el('th', 'ov-species', sp.label);
+        th.scope = 'col';
+        annotHead.appendChild(th);
+    });
+    annotHead.appendChild(el('td'));
+    annotHead.lastChild.style.background = 'none';
+
+    D.annotations.forEach(function (item) {
+        var row = annot.insertRow();
+        row.className = 'ov-row' + (item.flag ? ' flag' : '');
+        row.dataset.tip = item.label + ': ' + item.about;
+        row.insertCell().textContent = item.label;
+        D.species.forEach(function (sp) {
+            var cell = row.insertCell();
+            var value = item[sp.key];
+            if (value) { cell.className = 'num ov-count'; cell.textContent = value; }
+            else { cell.className = 'none'; cell.textContent = '–'; }
+        });
+        row.insertCell().textContent = item.unit;
+    });
+    right.appendChild(annot);
+    body.appendChild(right);
+
+    /* ---------- tooltip (styled by the page's .chart-tip) ---------- */
+    var tip = el('div', 'chart-tip');
+    document.body.appendChild(tip);
+    function moveTip(e) {
+        var x = e.clientX + 14, y = e.clientY + 14, box = tip.getBoundingClientRect();
+        if (x + box.width > window.innerWidth - 8) x = Math.max(8, e.clientX - box.width - 14);
+        if (y + box.height > window.innerHeight - 8) y = e.clientY - box.height - 14;
+        tip.style.left = x + 'px';
+        tip.style.top = y + 'px';
+    }
+    function tipTarget(node) {
+        while (node && node !== host) {
+            if (node.dataset && node.dataset.tip) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+    var current = null;
+    function clearFocus() {
+        matrix.classList.remove('focus');
+        Array.prototype.forEach.call(matrix.querySelectorAll('.hl, .on'), function (n) {
+            n.classList.remove('hl', 'on');
+        });
+    }
+    host.addEventListener('mousemove', function (e) {
+        var target = tipTarget(e.target);
+        if (target !== current) {
+            current = target;
+            clearFocus();
+            if (!target) { tip.classList.remove('on'); return; }
+            tip.textContent = target.dataset.tip;
+            tip.classList.add('on');
+            /* In the matrix, light up the row and column the cell belongs to. */
+            if (matrix.contains(target)) {
+                matrix.classList.add('focus');
+                var row = target.dataset.row, col = target.dataset.col;
+                Array.prototype.forEach.call(matrix.querySelectorAll('[data-row], [data-col]'), function (n) {
+                    if ((row != null && n.dataset.row === row) || (col != null && n.dataset.col === col)) {
+                        n.classList.add('hl');
+                    }
+                });
+                if (target.classList.contains('ov-cell')) target.classList.add('on');
+            }
+        }
+        if (target) moveTip(e);
+    });
+    host.addEventListener('mouseleave', function () {
+        current = null;
+        clearFocus();
+        tip.classList.remove('on');
+    });
+
+    /* ---------- count up, once, when the panel comes into view ---------- */
+    var counters = [];
+    Array.prototype.forEach.call(host.querySelectorAll('.ov-count'), function (node) {
+        var text = node.textContent;
+        var m = /^(\D*)([\d,]+(?:\.\d+)?)(.*)$/.exec(text);
+        if (!m) return;
+        var decimals = (m[2].split('.')[1] || '').length;
+        counters.push({
+            node: node, text: text, prefix: m[1], suffix: m[3], decimals: decimals,
+            value: parseFloat(m[2].replace(/,/g, ''))
+        });
+    });
+    function frame(progress) {
+        var eased = 1 - Math.pow(1 - progress, 3);
+        counters.forEach(function (c) {
+            if (progress >= 1) { c.node.textContent = c.text; return; }
+            var v = c.value * eased;
+            c.node.textContent = c.prefix + (c.decimals
+                ? v.toFixed(c.decimals)
+                : Math.round(v).toLocaleString('en-US')) + c.suffix;
+        });
+    }
+    function run() {
+        var start = null, duration = 1100;
+        function tick(now) {
+            if (start == null) start = now;
+            var progress = Math.min(1, (now - start) / duration);
+            frame(progress);
+            if (progress < 1) requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+        /* Whatever happens to the animation (a background tab pauses it), the
+           real numbers are in place shortly after. */
+        setTimeout(function () { frame(1); }, duration + 400);
+    }
+    var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!still && 'IntersectionObserver' in window && counters.length) {
+        frame(0);
+        var watcher = new IntersectionObserver(function (entries) {
+            if (entries.some(function (entry) { return entry.isIntersecting; })) {
+                watcher.disconnect();
+                run();
+            }
+        }, { threshold: 0.25 });
+        watcher.observe(host);
+    }
+})();
+</script>

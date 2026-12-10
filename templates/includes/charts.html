@@ -1,0 +1,437 @@
+{% comment %}
+The site's charts: one small library, window.TFBSCharts, used by the home
+page's "Database at a glance" and by the TF summary above a TF search.  Plain
+SVG, no dependency.  Include this before the script that draws.
+
+Look and behaviour, in one place so both pages stay alike:
+
+  * one colour per chart, by subject, the same on both pages: cell lines blue,
+    transcription factors orange, chromosomes aqua, genomic context violet.
+    Where colour names a series inside one chart the sets were checked to stay
+    apart under colour-vision deficiency: yellow / violet for the two scores,
+    blue / orange / aqua for the three assays.  Aqua with magenta fails that
+    check; do not pair them.
+  * 14px labels; bars at most 22px thick with a rounded data end
+  * bars grow in when a chart is first drawn
+  * click (or Enter) on a bar selects it: the others fade, and the exact value
+    appears on the line under the card's title, with a search link where there is
+    something to search.  Click it again, or the empty plot, to clear.
+  * hover shows the same value in a tooltip
+
+    var card = TFBSCharts.card(host, 'Title');
+    TFBSCharts.bars(card, rows, options);       horizontal, for named things
+    TFBSCharts.columns(card, rows, options);    vertical, for an ordered scale
+    TFBSCharts.grouped(card, labels, series, options);
+
+A row is {label, value, text, detail, href, hrefLabel, mark, color}: `text` is
+printed at the bar's end, `detail` in the readout and tooltip, `mark` draws a
+reference tick on the same scale.
+{% endcomment %}
+<style>
+    :root {
+        --tc-blue: #257de0;
+        --tc-orange: #f47230;
+        --tc-aqua: #00b894;
+        --tc-yellow: #f2a600;
+        --tc-violet: #6a4ce2;
+        --tc-ink: #191919;
+        --tc-ink-2: #666666;
+        --tc-grid: #e7e7e7;
+        --tc-base: #c2c2c2;
+        --tc-line: rgba(11, 11, 11, 0.10);
+    }
+    .tc-card {
+        background: #ffffff; border: 1px solid var(--tc-line); border-radius: 10px;
+        padding: 18px 20px 16px; margin: 0; min-width: 0; text-align: left;
+    }
+    /* The readout has a line of its own, always there, so selecting a bar
+       never moves the chart. */
+    .tc-head { margin-bottom: 8px; }
+    .tc-head h3 { margin: 0; font-size: 17px; font-weight: 600; color: var(--tc-ink); }
+    .tc-readout {
+        display: block; min-height: 28px; margin-top: 4px; line-height: 28px;
+        font-size: 14px; color: var(--tc-ink-2);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .tc-readout.in { animation: tc-readout 0.22s ease-out; }
+    .tc-readout b { color: var(--tc-ink); font-weight: 600; margin-right: 6px; }
+    .tc-readout a {
+        display: inline-block; margin-left: 10px; padding: 0 13px; line-height: 24px; border-radius: 999px;
+        background: var(--tc-blue); color: #ffffff; font-size: 13px; text-decoration: none;
+    }
+    .tc-readout a:hover { background: #1b64be; color: #ffffff; text-decoration: none; }
+    .tc-legend {
+        display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 10px; padding: 0;
+        list-style: none; font-size: 13px; color: var(--tc-ink-2);
+    }
+    .tc-legend li { display: inline-flex; align-items: center; gap: 7px; }
+    .tc-legend i { width: 11px; height: 11px; border-radius: 3px; flex: none; }
+    .tc-legend i.tick { width: 2px; height: 14px; border-radius: 0; background: var(--tc-ink); }
+
+    .tc-svg { display: block; overflow: visible; max-width: 100%; }
+    .tc-row { cursor: pointer; outline: none; }
+    .tc-hit { fill: transparent; }
+    .tc-row:hover .tc-hit { fill: rgba(37, 125, 224, 0.06); }
+    .tc-row:focus-visible .tc-hit { fill: rgba(37, 125, 224, 0.06); stroke: var(--tc-blue); stroke-width: 2; }
+    .tc-bar { fill: var(--c, var(--tc-blue)); transition: fill-opacity 0.2s ease; }
+    .tc-svg.has-sel .tc-row:not(.sel) .tc-bar { fill-opacity: 0.22; }
+    .tc-svg.has-sel .tc-row:not(.sel) .tc-cat,
+    .tc-svg.has-sel .tc-row:not(.sel) .tc-val { fill-opacity: 0.55; }
+    .tc-cat, .tc-val { font-size: 14px; fill: var(--tc-ink-2); transition: fill-opacity 0.2s ease; }
+    .tc-val { font-variant-numeric: tabular-nums; }
+    .tc-row.sel .tc-cat, .tc-row.sel .tc-val, .tc-row.sel .tc-tick { fill: var(--tc-ink); font-weight: 700; }
+    .tc-tick { font-size: 12.5px; fill: var(--tc-ink-2); font-variant-numeric: tabular-nums; }
+    .tc-grid { stroke: var(--tc-grid); stroke-width: 1; }
+    .tc-base { stroke: var(--tc-base); stroke-width: 1; }
+    .tc-mark { stroke: var(--tc-ink); stroke-width: 2; }
+
+    .tc-anim .tc-bar { transform-box: fill-box; animation: tc-grow-x 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both; transform-origin: left center; }
+    .tc-anim.vertical .tc-bar { animation-name: tc-grow-y; transform-origin: center bottom; }
+    .tc-anim .tc-val, .tc-anim .tc-mark { animation: tc-fade 0.4s ease-out 0.45s both; }
+    @keyframes tc-grow-x { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+    @keyframes tc-grow-y { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+    @keyframes tc-fade { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes tc-readout { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    @media (prefers-reduced-motion: reduce) {
+        .tc-anim .tc-bar, .tc-anim .tc-val, .tc-anim .tc-mark, .tc-readout.in { animation: none; }
+    }
+
+    .tc-tip {
+        position: fixed; z-index: 2000; pointer-events: none; opacity: 0;
+        transition: opacity 0.08s linear; background: #191919; color: #ffffff;
+        font-size: 13px; line-height: 1.4; padding: 6px 10px; border-radius: 6px; white-space: nowrap;
+    }
+    .tc-tip.on { opacity: 1; }
+</style>
+<script>
+window.TFBSCharts = (function () {
+    var NS = 'http://www.w3.org/2000/svg';
+    var FONT = '14px Arial, sans-serif';
+    var FONT_TICK = '12.5px Arial, sans-serif';
+    var BAND = 32, BAR = 22, RADIUS = 4;
+
+    function svg(name, attrs, text) {
+        var e = document.createElementNS(NS, name);
+        for (var k in attrs) e.setAttribute(k, attrs[k]);
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function html(name, cls, text) {
+        var e = document.createElement(name);
+        if (cls) e.className = cls;
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function full(n) { return Number(n).toLocaleString('en-US'); }
+    function compact(n) {
+        var a = Math.abs(n);
+        function trim(v) { return (Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)).replace(/\.0$/, ''); }
+        if (a >= 1e9) return trim(n / 1e9) + 'B';
+        if (a >= 1e6) return trim(n / 1e6) + 'M';
+        if (a >= 1e4) return trim(n / 1e3) + 'K';
+        return full(n);
+    }
+    function pct(part, whole) {
+        if (!whole) return '0%';
+        var v = part / whole * 100;
+        return (v > 0 && v < 1 ? v.toFixed(1) : v.toFixed(0)) + '%';
+    }
+    var ruler = document.createElement('canvas').getContext('2d');
+    function textWidth(t, font) { ruler.font = font || FONT; return ruler.measureText(t).width; }
+    function truncate(t, max) {
+        if (textWidth(t) <= max) return t;
+        while (t.length > 1 && textWidth(t + '…') > max) t = t.slice(0, -1);
+        return t + '…';
+    }
+    function niceMax(v) {
+        if (!(v > 0)) return 1;
+        var mag = Math.pow(10, Math.floor(Math.log10(v)));
+        var steps = [1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10];
+        for (var i = 0; i < steps.length; i++) if (v <= steps[i] * mag) return steps[i] * mag;
+        return 10 * mag;
+    }
+
+    /* ---------- tooltip ---------- */
+    var tip = null;
+    function moveTip(e) {
+        var x = e.clientX + 14, y = e.clientY + 14, box = tip.getBoundingClientRect();
+        if (x + box.width > window.innerWidth - 8) x = Math.max(8, e.clientX - box.width - 14);
+        if (y + box.height > window.innerHeight - 8) y = e.clientY - box.height - 14;
+        tip.style.left = x + 'px';
+        tip.style.top = y + 'px';
+    }
+    function showTip(text, e) {
+        if (!tip) { tip = html('div', 'tc-tip'); document.body.appendChild(tip); }
+        tip.textContent = text;
+        tip.classList.add('on');
+        moveTip(e);
+    }
+    function hideTip() { if (tip) tip.classList.remove('on'); }
+
+    /* ---------- card ---------- */
+    function card(host, title) {
+        var el = html('figure', 'tc-card');
+        var head = html('div', 'tc-head');
+        head.appendChild(html('h3', '', title));
+        var readout = html('span', 'tc-readout');
+        readout.setAttribute('aria-live', 'polite');
+        head.appendChild(readout);
+        el.appendChild(head);
+        var plot = html('div');
+        el.appendChild(plot);
+        host.appendChild(el);
+
+        return {
+            el: el, plot: plot, title: title,
+            legend: function (items) {
+                var list = html('ul', 'tc-legend');
+                items.forEach(function (item) {
+                    var li = html('li');
+                    var key = html('i', item.tick ? 'tick' : '');
+                    if (item.color) key.style.background = item.color;
+                    li.appendChild(key);
+                    li.appendChild(document.createTextNode(item.name));
+                    list.appendChild(li);
+                });
+                el.insertBefore(list, plot);
+            },
+            show: function (item) {
+                readout.textContent = '';
+                readout.classList.remove('in');
+                if (!item) return;
+                readout.appendChild(html('b', '', item.label));
+                readout.appendChild(document.createTextNode(item.detail));
+                if (item.href) {
+                    var a = html('a', '', (item.hrefLabel || 'Search') + ' →');
+                    a.href = item.href;
+                    readout.appendChild(a);
+                }
+                void readout.offsetWidth;           /* restart the entrance */
+                readout.classList.add('in');
+            }
+        };
+    }
+
+    /* Selection, keyboard and hover for the rows of one chart. */
+    function wire(root, c, items) {
+        var current = null;
+        function clear() {
+            if (current) current.g.classList.remove('sel');
+            current = null;
+            root.classList.remove('has-sel');
+            c.show(null);
+        }
+        function pick(item) {
+            if (current === item) { clear(); return; }
+            if (current) current.g.classList.remove('sel');
+            current = item;
+            item.g.classList.add('sel');
+            root.classList.add('has-sel');
+            c.show(item);
+        }
+        items.forEach(function (item) {
+            var g = item.g, label = item.label + ': ' + item.detail;
+            g.setAttribute('tabindex', '0');
+            g.setAttribute('role', 'button');
+            g.setAttribute('aria-label', label);
+            g.addEventListener('click', function (e) { e.stopPropagation(); pick(item); });
+            g.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(item); }
+                else if (e.key === 'Escape') clear();
+            });
+            g.addEventListener('mouseenter', function (e) { showTip(label, e); });
+            g.addEventListener('mousemove', moveTip);
+            g.addEventListener('mouseleave', hideTip);
+        });
+        root.addEventListener('click', clear);
+    }
+
+    function barRight(x, y, w, h) {
+        var r = Math.min(RADIUS, w, h / 2);
+        return 'M' + x + ',' + y + 'H' + (x + w - r) + 'a' + r + ',' + r + ' 0 0 1 ' + r + ',' + r +
+               'V' + (y + h - r) + 'a' + r + ',' + r + ' 0 0 1 ' + (-r) + ',' + r + 'H' + x + 'Z';
+    }
+    function barUp(x, base, w, h) {
+        var r = Math.min(RADIUS, h, w / 2);
+        return 'M' + x + ',' + base + 'V' + (base - h + r) + 'a' + r + ',' + r + ' 0 0 1 ' + r + ',' + (-r) +
+               'H' + (x + w - r) + 'a' + r + ',' + r + ' 0 0 1 ' + r + ',' + r + 'V' + base + 'Z';
+    }
+    function root(c, width, height, options, vertical) {
+        var node = svg('svg', {
+            class: 'tc-svg' + (options.animate === false ? '' : ' tc-anim') + (vertical ? ' vertical' : ''),
+            width: width, height: height, viewBox: '0 0 ' + width + ' ' + height,
+            role: 'group', 'aria-label': c.title
+        });
+        if (options.color) node.style.setProperty('--c', options.color);
+        return node;
+    }
+
+    /* ---------- horizontal bars ---------- */
+    function bars(c, rows, options) {
+        options = options || {};
+        c.plot.textContent = '';
+        var width = Math.max(280, c.plot.clientWidth || 420);
+        var valueW = 0;
+        rows.forEach(function (r) { valueW = Math.max(valueW, textWidth(r.text)); });
+        var labelW = Math.min(options.labelWidth || 210, Math.round(width * 0.38));
+        var x0 = labelW + 12, plotW = Math.max(40, width - x0 - Math.ceil(valueW) - 14);
+        var max = options.max || Math.max.apply(null, rows.map(function (r) {
+            return Math.max(r.value, r.mark || 0);
+        })) || 1;
+
+        var node = root(c, width, rows.length * BAND, options, false);
+        var items = [];
+        rows.forEach(function (r, i) {
+            var top = i * BAND, mid = top + BAND / 2, barTop = top + (BAND - BAR) / 2;
+            var w = Math.max(1, r.value / max * plotW);
+            var g = svg('g', { class: 'tc-row' });
+            g.appendChild(svg('rect', { class: 'tc-hit', x: 0, y: top, width: width, height: BAND, rx: 5 }));
+            g.appendChild(svg('text', {
+                class: 'tc-cat', x: labelW, y: mid, 'text-anchor': 'end', 'dominant-baseline': 'central'
+            }, truncate(r.label, labelW)));
+            var bar = svg('path', { class: 'tc-bar', d: barRight(x0, barTop, w, BAR) });
+            bar.style.animationDelay = (i * 28) + 'ms';
+            if (r.color) bar.style.setProperty('--c', r.color);
+            g.appendChild(bar);
+            var textX = x0 + w + 9;
+            if (r.mark != null) {
+                var mx = x0 + r.mark / max * plotW;
+                g.appendChild(svg('line', { class: 'tc-mark', x1: mx, x2: mx, y1: barTop - 2, y2: barTop + BAR + 2 }));
+                textX = Math.max(textX, mx + 9);
+            }
+            g.appendChild(svg('text', { class: 'tc-val', x: textX, y: mid, 'dominant-baseline': 'central' }, r.text));
+            node.appendChild(g);
+            items.push({ g: g, label: r.label, detail: r.detail, href: r.href, hrefLabel: r.hrefLabel });
+        });
+        wire(node, c, items);
+        c.plot.appendChild(node);
+    }
+
+    /* Shared frame of the two vertical forms: gridlines and value ticks. */
+    function frame(node, max, padLeft, plotW, base, plotH) {
+        [0, 0.25, 0.5, 0.75, 1].forEach(function (f) {
+            var y = base - f * plotH;
+            node.appendChild(svg('line', {
+                class: f === 0 ? 'tc-base' : 'tc-grid', x1: padLeft, x2: padLeft + plotW, y1: y, y2: y
+            }));
+            node.appendChild(svg('text', {
+                class: 'tc-tick', x: padLeft - 8, y: y, 'text-anchor': 'end', 'dominant-baseline': 'central'
+            }, compact(max * f)));
+        });
+    }
+    function leftPad(max) {
+        var widest = 0;
+        [0.25, 0.5, 0.75, 1].forEach(function (f) {
+            widest = Math.max(widest, textWidth(compact(max * f), FONT_TICK));
+        });
+        return Math.ceil(widest) + 12;
+    }
+
+    /* ---------- columns ---------- */
+    function columns(c, rows, options) {
+        options = options || {};
+        c.plot.textContent = '';
+        var width = Math.max(280, c.plot.clientWidth || 420);
+        var plotH = options.height || 220, padTop = 8;
+        var max = niceMax(Math.max.apply(null, rows.map(function (r) { return r.value; })));
+        var padLeft = leftPad(max), plotW = width - padLeft - 4;
+        var band = plotW / rows.length, barW = Math.min(BAR, Math.max(3, band - 4));
+        var base = padTop + plotH;
+
+        var node = root(c, width, base + 24, options, true);
+        frame(node, max, padLeft, plotW, base, plotH);
+        var items = [];
+        rows.forEach(function (r, i) {
+            var x = padLeft + i * band + (band - barW) / 2, h = r.value / max * plotH;
+            var g = svg('g', { class: 'tc-row' });
+            g.appendChild(svg('rect', {
+                class: 'tc-hit', x: padLeft + i * band, y: padTop, width: band, height: plotH + 24, rx: 4
+            }));
+            if (h > 0) {
+                var bar = svg('path', { class: 'tc-bar', d: barUp(x, base, barW, Math.max(1, h)) });
+                bar.style.animationDelay = (i * 18) + 'ms';
+                g.appendChild(bar);
+            }
+            g.appendChild(svg('text', {
+                class: 'tc-tick', x: padLeft + i * band + band / 2, y: base + 16, 'text-anchor': 'middle'
+            }, r.label));
+            node.appendChild(g);
+            items.push({ g: g, label: r.name || r.label, detail: r.detail });
+        });
+        wire(node, c, items);
+        c.plot.appendChild(node);
+    }
+
+    /* ---------- grouped columns: a few series over one ordered scale ---------- */
+    function grouped(c, labels, series, options) {
+        options = options || {};
+        c.plot.textContent = '';
+        var width = Math.max(280, c.plot.clientWidth || 420);
+        var plotH = options.height || 220, padTop = 8;
+        var rawMax = 0;
+        series.forEach(function (s) {
+            labels.forEach(function (label) { rawMax = Math.max(rawMax, s.values[label] || 0); });
+        });
+        var max = niceMax(rawMax);
+        var padLeft = leftPad(max), plotW = width - padLeft - 4;
+        var band = plotW / labels.length;
+        var barW = Math.max(3, Math.min(BAR, (band - 8) / series.length - 2));
+        var groupW = barW * series.length + 2 * (series.length - 1);
+        var base = padTop + plotH;
+
+        var node = root(c, width, base + 24, options, true);
+        frame(node, max, padLeft, plotW, base, plotH);
+        var items = [];
+        labels.forEach(function (label, i) {
+            var g = svg('g', { class: 'tc-row' });
+            g.appendChild(svg('rect', {
+                class: 'tc-hit', x: padLeft + i * band, y: padTop, width: band, height: plotH + 24, rx: 4
+            }));
+            var parts = [];
+            series.forEach(function (s, k) {
+                var value = s.values[label];
+                if (value == null) return;
+                parts.push(s.name + ' ' + full(value));
+                var x = padLeft + i * band + (band - groupW) / 2 + k * (barW + 2);
+                var bar = svg('path', {
+                    class: 'tc-bar', d: barUp(x, base, barW, Math.max(1, value / max * plotH))
+                });
+                bar.style.setProperty('--c', s.color);
+                bar.style.animationDelay = (i * 22) + 'ms';
+                g.appendChild(bar);
+            });
+            g.appendChild(svg('text', {
+                class: 'tc-tick', x: padLeft + i * band + band / 2, y: base + 16, 'text-anchor': 'middle'
+            }, label));
+            node.appendChild(g);
+            items.push({
+                g: g, label: (options.prefix || '') + label,
+                detail: parts.join(' · ') + (options.unit ? ' ' + options.unit : '')
+            });
+        });
+        wire(node, c, items);
+        c.plot.appendChild(node);
+    }
+
+    /* Count a tile's number up from zero; `format` turns a value into text. */
+    function countUp(node, value, format) {
+        var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (still) { node.textContent = format(value); return; }
+        var start = null, duration = 900;
+        function tick(now) {
+            if (start == null) start = now;
+            var p = Math.min(1, (now - start) / duration);
+            node.textContent = format(value * (1 - Math.pow(1 - p, 3)));
+            if (p < 1) requestAnimationFrame(tick);
+        }
+        node.textContent = format(0);
+        requestAnimationFrame(tick);
+        setTimeout(function () { node.textContent = format(value); }, duration + 400);
+    }
+
+    return {
+        card: card, bars: bars, columns: columns, grouped: grouped, countUp: countUp,
+        full: full, compact: compact, pct: pct, svg: svg, html: html, textWidth: textWidth
+    };
+})();
+</script>

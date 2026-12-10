@@ -21,12 +21,18 @@ outside this repository.
 |---|---|
 | `home/views.py` | every page, the search queries, the public API (`/api/v1/`) |
 | `home/downloads.py` | CSV download engine: build once into a disk cache, serve with resume |
+| `home/tf_summary.py` | the per-TF summary above a TF search; the list of repeat-rich TFs |
 | `home/urls.py` | routes |
 | `core/settings.py` | databases (`human`, `mouse`; `default` is mouse), cache, `SITE_URL` |
 | `gunicorn-cfg.py` | production server settings (threaded workers) |
 | `templates/pages/` | page templates; `about.html`, `api_docs.html` are prose |
+| `templates/includes/` | `charts.html` (the chart library both pages draw with: colours, sizes, animation, click-to-select); `topbar.html`; `tf_summary.html` (summary panel and logo drawing); `overview.html` (home page source x assay panel); `tour.html` (guided tour, steps listed at its top) |
 | `instruction/` | SQL scripts the databases need, the database checker, the load script, the deployment guide |
 | `staticfiles/documents/database_stats_*.json` | pre-computed home page and About page figures |
+| `staticfiles/documents/tf_summary_*.json` | pre-computed per-TF figures (`instruction/make_tf_summaries.py`) |
+| `staticfiles/documents/tf_motifs.json` | JASPAR and HOCOMOCO count matrices (`instruction/make_tf_motifs.py`) |
+| `staticfiles/documents/database_overview.json` | experiment counts for the home page overview; hand-edited, taken from the preprint figure |
+| `staticfiles/documents/examples/` | example upload files, served by `download_example` |
 
 ## Running locally
 
@@ -98,6 +104,15 @@ script in `instruction/`:
 - **gunicorn must run threaded workers.** One sync worker serves one request
   at a time and kills requests after 30 s; that was the "502 Proxy Error" and
   the failed downloads.
+- **Per-TF summaries are files, not queries.** Counting one TF live takes up
+  to 18 s (CTCF), so `make_tf_summaries.py` counts all of them once. The file
+  leaves duplicate regions out, so "Binding regions" equals the search total.
+  The owner asked for this to be solved in code, without new database objects.
+- **Logos are drawn in the page from count matrices**, so no page view depends
+  on jaspar.elixir.no or hocomoco13.autosome.org being reachable.
+- **Locations are checked against the `chromosome` enum** before querying
+  (`_known_chromosomes`); an unknown name is an SQL error otherwise. chrX, chrY
+  and chrM are accepted, in any letter case.
 - **API links use `settings.SITE_URL`**, not the request's host, because the
   proxy hides the public address.
 
@@ -121,3 +136,5 @@ script in `instruction/`:
 | 2026-12-09 | 9 (update) | One `tf_evidence` index replacing two, for cell-line searches. `enable_hashagg=off`. Chromosome ID-range fix. |
 | 2026-12-09 | 10 | Duplicate regions hidden through `tfbs_duplicate_region`; totals, pages and downloads now agree. |
 | 2026-12-09 | 11 | About page rewritten (shorter text, source and assay tables, bioRxiv citation, contacts). `instruction/server_deployment.md` and this file added. Load script runs all SQL scripts and empties the cache. |
+| 2026-12-09 | 12 | TF summary above TF searches (motif logos, tiles, charts) and a note for 17 repeat-rich TFs (human). BED upload and example files. chrX/chrY searches. Home page overview panel replacing the source and assay charts. Quick tour. |
+| 2026-12-09 | 13 | Charts redesigned on one shared library (`includes/charts.html`): larger type, one colour per chart by subject (cell lines blue, TFs orange, chromosomes aqua, context violet, scores violet/yellow), grow-in animation, click a bar to select it and read its exact value. Subtitles, "Show table" links, tile notes and the "Counted" dates removed. TF summary laid out in two rows of two. |

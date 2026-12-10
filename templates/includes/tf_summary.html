@@ -1,0 +1,326 @@
+{% comment %}
+Summary of one transcription factor, shown above the results of a TF search.
+
+Context: tf_summary (home/tf_summary.py: summary_for).  The counts come from a
+file built ahead of time (instruction/make_tf_summaries.py) and the motifs from
+another (instruction/make_tf_motifs.py), so nothing here queries the database.
+The logos are drawn from count matrices in the page; no request leaves the site.
+Charts: includes/charts.html.
+{% endcomment %}
+{% include "includes/charts.html" %}
+<style>
+    .tfsum {
+        background: #ffffff; border-radius: 10px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+        padding: 22px 24px; margin-bottom: 20px;
+    }
+    .tfsum-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; }
+    .tfsum-head h2 { margin: 0; font-size: 30px; font-weight: 700; color: #191919; }
+    .tfsum-kind { font-size: 16px; color: #666666; }
+    .tfsum-toggle {
+        margin-left: auto; border: 1px solid rgba(11, 11, 11, 0.15); background: #ffffff;
+        border-radius: 999px; padding: 5px 16px; font-size: 14px; color: #257de0; cursor: pointer;
+    }
+    .tfsum-toggle:hover { background: #f2f6fc; }
+    .tfsum-meta { margin: 8px 0 0; font-size: 15px; color: #666666; }
+    .tfsum-meta a { color: #257de0; }
+    .tfsum-meta span + span::before { content: "\00b7"; margin: 0 8px; color: #9c9c9c; }
+    .tfsum-notice {
+        display: flex; gap: 12px; margin: 16px 0 0; padding: 13px 16px;
+        background: #fff6e0; border: 1px solid #ecc766; border-left-width: 5px;
+        border-radius: 8px; font-size: 15px; color: #4a3600;
+    }
+    .tfsum-notice strong { white-space: nowrap; }
+    .tfsum-body { margin-top: 18px; display: grid; gap: 16px; }
+    .tfsum-kpis {
+        display: grid; gap: 16px;
+        grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+    }
+    .tfsum-kpi { border: 1px solid rgba(11, 11, 11, 0.10); border-left: 6px solid #257de0; border-radius: 10px; padding: 14px 18px; }
+    .tfsum-kpi p { margin: 0; }
+    .tfsum-kpi-label { font-size: 14px; color: #666666; }
+    .tfsum-kpi-value { font-size: 32px; line-height: 1.2; font-weight: 600; color: #191919; }
+    .tfsum-kpi-note { font-size: 13px; color: #666666; min-height: 19px; }
+    .tfsum-pair {
+        display: grid; gap: 16px; align-items: stretch;
+        grid-template-columns: repeat(auto-fit, minmax(min(440px, 100%), 1fr));
+    }
+    .tfsum-motifs { display: flex; flex-wrap: wrap; gap: 18px 40px; }
+    .tfsum-motif { min-width: 0; }
+    .tfsum-motif-title { font-size: 15px; color: #666666; margin: 0 0 6px; }
+    .tfsum-motif-title a { color: #257de0; }
+    .tfsum-none { font-size: 15px; color: #666666; margin: 0; }
+</style>
+
+<section class="tfsum" id="tf-summary" aria-label="Transcription factor summary">
+    <div class="tfsum-head">
+        <h2>{{ tf_summary.symbol }}</h2>
+        <span class="tfsum-kind">{{ tf_summary.species|title }} transcription factor</span>
+        <button type="button" class="tfsum-toggle" id="tfsum-toggle" aria-expanded="true">Hide summary</button>
+    </div>
+    <p class="tfsum-meta" id="tfsum-meta"></p>
+    {% if tf_summary.symbol != tf_summary.query %}
+    <p class="tfsum-meta">
+        TFBSpedia lists {{ tf_summary.query }} as {{ tf_summary.symbol }}.
+        <a href="{% url 'search_results' %}?query={{ tf_summary.symbol|urlencode }}&amp;species={{ tf_summary.species }}">Search {{ tf_summary.symbol }}</a>
+    </p>
+    {% endif %}
+
+    {% if tf_summary.repeat_rich %}
+    <div class="tfsum-notice" role="note">
+        <strong>Repetitive elements</strong>
+        <span>
+            In the TFBSpedia analysis of ChIP-seq sites, {{ tf_summary.symbol }} binding
+            sites are highly overlapped with repetitive elements, and few of them lie in
+            open chromatin. It is one of 17 transcription factors with this pattern.
+            Interpret its binding sites with care.
+        </span>
+    </div>
+    {% endif %}
+
+    <div class="tfsum-body" id="tfsum-body">
+        <div class="tfsum-kpis" id="tfsum-kpis"></div>
+        <div id="tfsum-motif"></div>
+        <div class="tfsum-pair" id="tfsum-pair-1"></div>
+        <div class="tfsum-pair" id="tfsum-pair-2"></div>
+    </div>
+</section>
+{{ tf_summary|json_script:"tf-summary-data" }}
+
+<script>
+(function () {
+    var node = document.getElementById('tf-summary-data');
+    if (!node) return;
+    var S = JSON.parse(node.textContent);
+    var stats = S.stats;
+    var C = window.TFBSCharts;
+    var full = C.full, compact = C.compact, pct = C.pct;
+    var ASSAY_COLOR = { 'ChIP-seq': 'var(--tc-blue)', 'ATAC-seq': 'var(--tc-orange)', 'DNase-seq': 'var(--tc-aqua)' };
+
+    /* ---------- sequence logo ----------
+       Letter height = frequency x information content of the position, so a
+       column's total height is its information in bits (0 to 2). */
+    var GLYPH = {
+        A: 'M0,100 L33,0 L67,0 L100,100 L75,100 L66,75 L34,75 L25,100 Z M41,55 L59,55 L50,25 Z',
+        C: 'M100,28 C100,-13 0,-13 0,50 C0,113 100,113 100,72 L75,72 C75,90 30,90 30,50 C30,10 75,10 75,28 Z',
+        G: 'M100,28 C100,-13 0,-13 0,50 C0,113 100,113 100,72 L100,48 L55,48 L55,72 L75,72 C75,90 30,90 30,50 C30,10 75,10 75,28 Z',
+        T: 'M0,0 L100,0 L100,16 L60,16 L60,100 L40,100 L40,16 L0,16 Z'
+    };
+    var BASES = ['A', 'C', 'G', 'T'];
+    var BASE_COLOR = { A: '#109648', C: '#255c99', G: '#f7b32b', T: '#d62839' };
+
+    function logo(host, counts, label) {
+        var avail = Math.max(200, (host.clientWidth || 420) - 4);
+        var padLeft = 34, plotH = 110, padTop = 6;
+        var colW = Math.max(9, Math.min(28, (avail - padLeft) / counts.length));
+        var width = padLeft + colW * counts.length, base = padTop + plotH;
+
+        var svg = C.svg('svg', { width: width, height: base + 22, role: 'img', 'aria-label': label });
+        [0, 1, 2].forEach(function (bits) {
+            var y = base - bits / 2 * plotH;
+            svg.appendChild(C.svg('line', {
+                class: bits === 0 ? 'tc-base' : 'tc-grid', x1: padLeft, x2: width, y1: y, y2: y
+            }));
+            svg.appendChild(C.svg('text', {
+                class: 'tc-tick', x: padLeft - 6, y: y, 'text-anchor': 'end', 'dominant-baseline': 'central'
+            }, bits));
+        });
+        svg.appendChild(C.svg('text', {
+            class: 'tc-tick', 'text-anchor': 'middle',
+            transform: 'translate(8,' + (padTop + plotH / 2) + ') rotate(-90)'
+        }, 'bits'));
+
+        counts.forEach(function (column, i) {
+            var total = column.reduce(function (a, b) { return a + b; }, 0) + 4 * 0.25;
+            var freq = column.map(function (c) { return (c + 0.25) / total; });
+            var info = 2 + freq.reduce(function (a, f) { return a + f * Math.log2(f); }, 0);
+            var order = [0, 1, 2, 3].sort(function (a, b) { return freq[a] - freq[b]; });
+            var y = base;
+            order.forEach(function (b) {
+                var h = freq[b] * info / 2 * plotH;
+                if (h < 0.4) return;
+                y -= h;
+                svg.appendChild(C.svg('path', {
+                    d: GLYPH[BASES[b]], fill: BASE_COLOR[BASES[b]], 'fill-rule': 'evenodd',
+                    transform: 'translate(' + (padLeft + i * colW + 1) + ',' + y + ') ' +
+                               'scale(' + ((colW - 2) / 100) + ',' + (h / 100) + ')'
+                }));
+            });
+            if (colW >= 15 || (i + 1) % 5 === 0 || i === 0) {
+                svg.appendChild(C.svg('text', {
+                    class: 'tc-tick', x: padLeft + i * colW + colW / 2, y: base + 16, 'text-anchor': 'middle'
+                }, i + 1));
+            }
+        });
+        host.appendChild(svg);
+    }
+
+    /* ---------- header line: family and gene links ---------- */
+    (function () {
+        var meta = document.getElementById('tfsum-meta');
+        function add(text, href) {
+            var span = C.html('span');
+            if (href) {
+                var a = C.html('a', '', text);
+                a.href = href; a.target = '_blank'; a.rel = 'noopener';
+                span.appendChild(a);
+            } else span.textContent = text;
+            meta.appendChild(span);
+        }
+        if (!stats) return;
+        if (stats.dbd) add('DNA-binding domain: ' + stats.dbd);
+        if (stats.gene_group) add(stats.gene_group.split('|').join(', '));
+        /* The dictionary carries human gene identifiers for both species. */
+        if (S.species === 'human') {
+            if (stats.hgnc_id) add(stats.hgnc_id, 'https://www.genenames.org/data/gene-symbol-report/#!/hgnc_id/' + stats.hgnc_id);
+            if (stats.ensembl_gene_id) add(stats.ensembl_gene_id, 'https://www.ensembl.org/Homo_sapiens/Gene/Summary?g=' + stats.ensembl_gene_id);
+            if (stats.entrez_id) add('NCBI Gene ' + stats.entrez_id, 'https://www.ncbi.nlm.nih.gov/gene/' + stats.entrez_id);
+        }
+    })();
+
+    /* ---------- tiles ---------- */
+    function tiles(animate) {
+        var host = document.getElementById('tfsum-kpis');
+        host.innerHTML = '';
+        if (!stats) { host.hidden = true; return; }
+        var sources = {};
+        stats.sources.forEach(function (s) { sources[s[0]] = 1; });
+        var list = [
+            ['Binding regions', stats.regions,
+             stats.rank ? 'rank ' + full(stats.rank) + ' of ' + full(S.ranked_tfs) : ''],
+            ['Measured (ChIP-seq)', stats.measured, pct(stats.measured, stats.regions)],
+            ['Predicted', stats.predicted, pct(stats.predicted, stats.regions)],
+            ['Cell lines and tissues', stats.n_cells, ''],
+            ['Source databases', Object.keys(sources).length, '']
+        ];
+        var accents = ['--tc-aqua', '--tc-blue', '--tc-orange', '--tc-violet', '--tc-yellow'];
+        list.forEach(function (t, i) {
+            var box = C.html('div', 'tfsum-kpi');
+            box.style.borderLeftColor = 'var(' + accents[i % accents.length] + ')';
+            box.appendChild(C.html('p', 'tfsum-kpi-label', t[0]));
+            var value = C.html('p', 'tfsum-kpi-value');
+            box.appendChild(value);
+            box.appendChild(C.html('p', 'tfsum-kpi-note', t[2]));
+            host.appendChild(box);
+            function show(v) { return full(Math.round(v)); }
+            if (animate) C.countUp(value, t[1], show); else value.textContent = show(t[1]);
+        });
+    }
+
+    /* ---------- figures ---------- */
+    function searchUrl(cell) {
+        return '/search/?query=' + encodeURIComponent(S.query) + '&species=' + encodeURIComponent(S.species) +
+               '&cell_line=' + encodeURIComponent(cell) + '&tfbs_type=all';
+    }
+    function share(value) { return full(value) + ' regions · ' + pct(value, stats.regions); }
+
+    function figures(animate) {
+        var slots = ['tfsum-motif', 'tfsum-pair-1', 'tfsum-pair-2'].map(function (id) {
+            var slot = document.getElementById(id);
+            slot.innerHTML = '';
+            return slot;
+        });
+        var options = { animate: animate };
+
+        if (S.motifs_available) {
+            var motif = C.card(slots[0], 'Binding motif');
+            var wrap = C.html('div', 'tfsum-motifs');
+            motif.plot.appendChild(wrap);
+            [['jaspar', 'JASPAR'], ['hocomoco', 'HOCOMOCO']].forEach(function (pair) {
+                var m = S.motifs[pair[0]];
+                var box = C.html('div', 'tfsum-motif');
+                wrap.appendChild(box);
+                if (!m) {
+                    box.appendChild(C.html('p', 'tfsum-motif-title', pair[1]));
+                    box.appendChild(C.html('p', 'tfsum-none', 'No ' + S.symbol + ' motif.'));
+                    return;
+                }
+                var title = C.html('p', 'tfsum-motif-title', pair[1] + ' · ');
+                var a = C.html('a', '', m.id);
+                a.href = m.url; a.target = '_blank'; a.rel = 'noopener';
+                title.appendChild(a);
+                if (m.name && m.name.toUpperCase() !== S.symbol.toUpperCase()) {
+                    title.appendChild(document.createTextNode(' (' + m.name + ')'));
+                }
+                box.appendChild(title);
+                var plot = C.html('div');
+                plot.style.width = Math.min(520, Math.max(240, (motif.plot.clientWidth || 900) / 2 - 24)) + 'px';
+                box.appendChild(plot);
+                logo(plot, m.counts, pair[1] + ' motif ' + m.id);
+            });
+        }
+        if (!stats) return;
+
+        /* Two rows of two: chromosome beside context, cell lines beside
+           sources.  Cards in a row share its height. */
+        var keys = Object.keys(S.context_labels || {}).filter(function (k) { return k in stats.context; });
+        var chrom = C.card(slots[1], 'Regions per chromosome');
+        var context = keys.length ? C.card(slots[1], 'Genomic context') : null;
+        var cells = stats.top_cells.length ? C.card(slots[2], 'Top cell lines and tissues') : null;
+        var sources = C.card(slots[2], 'Source and assay');
+
+        C.columns(chrom, S.chromosomes.map(function (c, i) {
+            return { label: c.replace(/^chr/i, ''), name: c, value: stats.chromosomes[i],
+                     detail: share(stats.chromosomes[i]) };
+        }), { animate: animate, height: 172, color: 'var(--tc-aqua)' });
+
+        if (cells) {
+            C.bars(cells, stats.top_cells.slice(0, 10).map(function (c) {
+                return { label: c[0], value: c[1], text: compact(c[1]), detail: share(c[1]),
+                         href: searchUrl(c[0]), hrefLabel: 'Search in ' + c[0] };
+            }), { animate: animate, color: 'var(--tc-blue)' });
+        }
+
+        /* Colour names the assay here, so the card carries a legend. */
+        var assays = [];
+        stats.sources.forEach(function (s) { if (assays.indexOf(s[1]) < 0) assays.push(s[1]); });
+        sources.legend(Object.keys(ASSAY_COLOR).filter(function (a) { return assays.indexOf(a) >= 0; })
+            .map(function (a) { return { name: a, color: ASSAY_COLOR[a] }; }));
+        C.bars(sources, stats.sources.map(function (s) {
+            return { label: s[0] + ' · ' + s[1], value: s[2], text: compact(s[2]),
+                     detail: share(s[2]), color: ASSAY_COLOR[s[1]] };
+        }), options);
+
+        if (context) {
+            var bg = S.background || {};
+            context.legend([{ name: 'all regions in the database', tick: true }]);
+            C.bars(context, keys.map(function (k) {
+                var all = bg.regions ? (bg.context[k] || 0) / bg.regions * 100 : null;
+                return {
+                    label: S.context_labels[k], value: stats.context[k] / stats.regions * 100, mark: all,
+                    text: pct(stats.context[k], stats.regions),
+                    detail: full(stats.context[k]) + ' regions · ' + pct(stats.context[k], stats.regions) +
+                            (all == null ? '' : ' · all regions ' + pct(bg.context[k] || 0, bg.regions))
+                };
+            }), { animate: animate, max: 100, color: 'var(--tc-violet)' });
+        }
+    }
+
+    function draw(animate) { tiles(animate); figures(animate); }
+    draw(true);
+
+    /* Collapse, remembered for the next search. */
+    var toggle = document.getElementById('tfsum-toggle');
+    var body = document.getElementById('tfsum-body');
+    function setOpen(open) {
+        body.hidden = !open;
+        body.style.display = open ? '' : 'none';
+        toggle.textContent = open ? 'Hide summary' : 'Show summary';
+        toggle.setAttribute('aria-expanded', String(open));
+        if (open) draw(true);
+    }
+    toggle.addEventListener('click', function () {
+        var open = body.hidden;
+        try { localStorage.setItem('tfbspedia-summary', open ? 'open' : 'closed'); } catch (e) {}
+        setOpen(open);
+    });
+    try { if (localStorage.getItem('tfbspedia-summary') === 'closed') setOpen(false); } catch (e) {}
+
+    var timer, lastWidth = window.innerWidth;
+    window.addEventListener('resize', function () {
+        if (window.innerWidth === lastWidth) return;
+        lastWidth = window.innerWidth;
+        clearTimeout(timer);
+        timer = setTimeout(function () { if (!body.hidden) figures(false); }, 150);
+    });
+})();
+</script>

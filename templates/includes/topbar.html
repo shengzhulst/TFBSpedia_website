@@ -131,6 +131,11 @@ markup rather than living in a separate stylesheet.
             <a class="tfbs-tab" href="{% url 'about' %}"
                {% if request.resolver_match.url_name == 'about' %}aria-current="page"{% endif %}>About</a>
         </li>
+        <li>
+            {# On the home page includes/tour.html starts the tour in place. #}
+            <a class="tfbs-tab" id="tfbs-tour-link" href="{% url 'index' %}?tour=1"
+               title="A one-minute walk through the home page">Quick tour</a>
+        </li>
     </ul>
 </nav>
 

@@ -1,0 +1,171 @@
+{
+ "note": "Counts of experiments and annotation sets behind TFBSpedia, as in the overview figure of the preprint. The database does not hold these, so edit them here. A missing cell means the source has no data of that kind.",
+ "species": [
+  {
+   "key": "human",
+   "label": "Human",
+   "assays": [
+    "ChIP-seq",
+    "ATAC-seq",
+    "DNase-seq"
+   ]
+  },
+  {
+   "key": "mouse",
+   "label": "Mouse",
+   "assays": [
+    "ChIP-seq",
+    "ATAC-seq"
+   ]
+  }
+ ],
+ "sources": [
+  {
+   "label": "UniBind",
+   "about": "ChIP-seq peaks that carry the TF's motif.",
+   "human": {
+    "ChIP-seq": 4619
+   },
+   "mouse": {
+    "ChIP-seq": 3070
+   }
+  },
+  {
+   "label": "UM",
+   "about": "ChIP-seq peaks and ATAC-seq footprints processed for TFBSpedia.",
+   "human": {
+    "ChIP-seq": 4598,
+    "ATAC-seq": 114
+   },
+   "mouse": {
+    "ChIP-seq": 5888,
+    "ATAC-seq": 15
+   }
+  },
+  {
+   "label": "Factorbook",
+   "about": "ChIP-seq motif sites and DNase-seq footprints.",
+   "human": {
+    "ChIP-seq": 2247,
+    "DNase-seq": 706
+   },
+   "mouse": {}
+  },
+  {
+   "label": "RegulomeDB",
+   "about": "Footprints from ATAC-seq and DNase-seq.",
+   "human": {
+    "ATAC-seq": 218,
+    "DNase-seq": 627
+   },
+   "mouse": {}
+  },
+  {
+   "label": "ENCODE footprint",
+   "about": "DNase-seq footprints from ENCODE.",
+   "human": {
+    "DNase-seq": 202
+   },
+   "mouse": {}
+  }
+ ],
+ "totals": [
+  {
+   "label": "Experiments",
+   "human": {
+    "ChIP-seq": "8,543",
+    "ATAC-seq": "220",
+    "DNase-seq": "≥ 706"
+   },
+   "mouse": {
+    "ChIP-seq": "6,197",
+    "ATAC-seq": "15"
+   }
+  },
+  {
+   "label": "TFs",
+   "human": {
+    "ChIP-seq": "957",
+    "ATAC-seq": "1,194",
+    "DNase-seq": "741"
+   },
+   "mouse": {
+    "ChIP-seq": "419",
+    "ATAC-seq": "523"
+   }
+  }
+ ],
+ "annotations": [
+  {
+   "label": "Enhancers / promoters",
+   "human": "1.67 M",
+   "mouse": "0.36 M",
+   "unit": "regions",
+   "about": "Enhancers and promoters that binding regions are compared with."
+  },
+  {
+   "label": "ENCODE cCREs",
+   "human": "0.92 M",
+   "mouse": "0.34 M",
+   "unit": "regions",
+   "about": "ENCODE candidate cis-regulatory elements."
+  },
+  {
+   "label": "ENCODE rE2G",
+   "human": "354",
+   "mouse": "",
+   "unit": "biosamples",
+   "about": "Regulatory element-gene links from ENCODE-rE2G."
+  },
+  {
+   "label": "Codebook ChIP / GHT-SELEX",
+   "human": "137",
+   "mouse": "",
+   "unit": "TFs",
+   "about": "Codebook ChIP-seq and GHT-SELEX experiments."
+  },
+  {
+   "label": "Histone marks",
+   "human": "6,062",
+   "mouse": "7,704",
+   "unit": "experiments",
+   "about": "Histone modification peaks."
+  },
+  {
+   "label": "GWAS Catalog",
+   "human": "6,035",
+   "mouse": "",
+   "unit": "publications",
+   "about": "Trait-associated variants from the GWAS Catalog."
+  },
+  {
+   "label": "GTEx eQTLs",
+   "human": "50",
+   "mouse": "",
+   "unit": "tissues",
+   "about": "Expression quantitative trait loci from GTEx."
+  },
+  {
+   "label": "Variable CpGs",
+   "human": "81",
+   "mouse": "",
+   "unit": "cell types",
+   "about": "CpG sites with variable DNA methylation."
+  },
+  {
+   "label": "Transposable elements",
+   "human": "2.21 M",
+   "mouse": "1.81 M",
+   "unit": "regions",
+   "about": "Annotated transposable elements."
+  },
+  {
+   "label": "ENCODE Blacklist",
+   "human": "910",
+   "mouse": "140",
+   "unit": "regions",
+   "flag": true,
+   "about": "Regions with anomalous sequencing signal; treat sites here with caution."
+  }
+ ]
+}

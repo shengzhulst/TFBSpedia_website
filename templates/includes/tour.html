@@ -1,0 +1,213 @@
+{% comment %}
+Guided tour of the home page.
+
+Starts by itself the first time a browser opens the home page, and again from
+"Quick tour" in the top bar (which links to /?tour=1 from other pages).  It can
+be skipped at any step; either way it is not shown automatically again
+(localStorage key "tfbspedia-tour").
+
+To change the tour, edit STEPS below: each step names the element to point at
+and the text to show.  A step whose element is missing is left out.
+{% endcomment %}
+<style>
+    .tour-shade { position: fixed; inset: 0; z-index: 3000; }
+    .tour-spot {
+        position: absolute; z-index: 3001; pointer-events: none; border-radius: 8px;
+        box-shadow: 0 0 0 4px #ffffff, 0 0 0 9999px rgba(11, 11, 11, 0.6);
+        transition: top 0.25s ease, left 0.25s ease, width 0.25s ease, height 0.25s ease;
+    }
+    .tour-card {
+        position: absolute; z-index: 3002; width: min(360px, calc(100vw - 24px));
+        background: #ffffff; border-radius: 8px; padding: 16px 18px 14px;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+        font-family: Arial, sans-serif; text-align: left; color: #1f1f1f;
+    }
+    .tour-step { margin: 0 0 4px; font-size: 12px; color: #898781; }
+    .tour-card h3 { margin: 0 0 6px; font-size: 17px; }
+    .tour-card p.tour-text { margin: 0 0 14px; font-size: 14px; line-height: 1.45; color: #52514e; }
+    .tour-actions { display: flex; align-items: center; gap: 8px; }
+    .tour-actions .tour-skip {
+        margin-right: auto; border: none; background: none; padding: 0;
+        font-size: 13px; color: #52514e; text-decoration: underline; cursor: pointer;
+    }
+    .tour-actions .tour-btn {
+        border: 1px solid #2a78d6; border-radius: 5px; padding: 6px 14px;
+        font-size: 14px; cursor: pointer; background: #ffffff; color: #2a78d6;
+    }
+    .tour-actions .tour-btn.primary { background: #2a78d6; color: #ffffff; }
+    .tour-actions .tour-btn:disabled { opacity: 0.4; cursor: default; }
+    @media (prefers-reduced-motion: reduce) { .tour-spot { transition: none; } }
+</style>
+<script>
+(function () {
+    var KEY = 'tfbspedia-tour';
+
+    function searchMode(mode) {
+        var radio = document.querySelector('input[name="search_type"][value="' + mode + '"]');
+        if (radio && !radio.checked) {
+            radio.checked = true;
+            radio.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+    }
+
+    var STEPS = [
+        {
+            target: '.tfbs-topbar',
+            title: 'The top bar',
+            text: 'Search brings you back to this page. Downloads has the list of transcription ' +
+                  'factors for each species, API is for scripts, and About explains the data and the scores.'
+        },
+        {
+            target: '#text-search-section',
+            before: function () { searchMode('text'); },
+            title: 'Search',
+            text: 'Type a transcription factor name (CTCF) or a region (chr1,10000,20000), choose ' +
+                  'Human or Mouse, and press Search. A TF search opens with a summary of that TF: ' +
+                  'its motif, how many regions it binds, and in which cell lines.'
+        },
+        {
+            target: '#advanced-toggle-btn',
+            before: function () { searchMode('text'); },
+            title: 'Narrow the search',
+            text: 'Advanced Search Options limit the results to one cell line or tissue, or to ' +
+                  'measured (ChIP-seq) or predicted sites.'
+        },
+        {
+            target: '#file-upload-section',
+            before: function () { searchMode('file'); },
+            title: 'Search many terms at once',
+            text: 'File Upload takes a .txt, .csv or .bed file with one TF name or region per line. ' +
+                  'Example files are listed here: load one with a click, or download it.'
+        },
+        {
+            target: '#db-overview',
+            before: function () { searchMode('text'); },
+            title: 'What is in the database',
+            text: 'The experiments behind TFBSpedia by source and assay, and the annotations each ' +
+                  'region is compared with. Point at a cell for details.'
+        },
+        {
+            target: '#db-stats-charts',
+            title: 'Database at a glance',
+            text: 'Figures for the species selected above them. Click a transcription factor bar to search it.'
+        }
+    ];
+
+    var shade, spot, card, steps, index, active = false;
+
+    function remember() { try { localStorage.setItem(KEY, 'seen'); } catch (e) {} }
+    function seen() { try { return localStorage.getItem(KEY) === 'seen'; } catch (e) { return true; } }
+
+    function place() {
+        var step = steps[index];
+        var el = document.querySelector(step.target);
+        var rect = el.getBoundingClientRect();
+        var pad = 6;
+        var top = rect.top + window.pageYOffset - pad;
+        var left = Math.max(4, rect.left + window.pageXOffset - pad);
+        var width = Math.min(rect.width + pad * 2, document.documentElement.clientWidth - left - 4);
+        var height = rect.height + pad * 2;
+        spot.style.top = top + 'px';
+        spot.style.left = left + 'px';
+        spot.style.width = width + 'px';
+        spot.style.height = height + 'px';
+
+        /* Below the target when there is room in the window, otherwise above;
+           inside it when it fills the window. */
+        var cardH = card.offsetHeight, cardW = card.offsetWidth, gap = 14;
+        var viewTop = window.pageYOffset, viewBottom = viewTop + window.innerHeight;
+        var cardTop = top + height + gap;
+        if (cardTop + cardH > viewBottom - 8) cardTop = top - cardH - gap;
+        if (cardTop < viewTop + 8) cardTop = Math.max(viewTop + 8, viewBottom - cardH - 16);
+        var cardLeft = left + width / 2 - cardW / 2;
+        cardLeft = Math.max(12, Math.min(cardLeft, document.documentElement.clientWidth - cardW - 12));
+        card.style.top = cardTop + 'px';
+        card.style.left = cardLeft + 'px';
+    }
+
+    function show(i) {
+        index = i;
+        var step = steps[index];
+        if (step.before) step.before();
+        var last = index === steps.length - 1;
+        card.querySelector('.tour-step').textContent = 'Step ' + (index + 1) + ' of ' + steps.length;
+        card.querySelector('h3').textContent = step.title;
+        card.querySelector('.tour-text').textContent = step.text;
+        card.querySelector('.tour-back').disabled = index === 0;
+        card.querySelector('.tour-next').textContent = last ? 'Done' : 'Next';
+        card.querySelector('.tour-skip').style.visibility = last ? 'hidden' : 'visible';
+
+        var el = document.querySelector(step.target);
+        var rect = el.getBoundingClientRect();
+        /* Tall targets are aligned to the top so their heading stays in view. */
+        el.scrollIntoView({ block: rect.height > window.innerHeight * 0.7 ? 'start' : 'center' });
+        place();
+        card.querySelector('.tour-next').focus();
+    }
+
+    function finish() {
+        if (!active) return;
+        active = false;
+        remember();
+        [shade, spot, card].forEach(function (node) { node.remove(); });
+        document.removeEventListener('keydown', onKey);
+        window.removeEventListener('resize', place);
+        searchMode('text');
+        window.scrollTo({ top: 0 });
+    }
+
+    function onKey(event) {
+        if (event.key === 'Escape') finish();
+        else if (event.key === 'ArrowRight') next();
+        else if (event.key === 'ArrowLeft' && index > 0) show(index - 1);
+    }
+    function next() { if (index === steps.length - 1) finish(); else show(index + 1); }
+
+    function start() {
+        if (active) return;
+        steps = STEPS.filter(function (step) { return document.querySelector(step.target); });
+        if (!steps.length) return;
+        active = true;
+
+        shade = document.createElement('div');
+        shade.className = 'tour-shade';
+        spot = document.createElement('div');
+        spot.className = 'tour-spot';
+        card = document.createElement('div');
+        card.className = 'tour-card';
+        card.setAttribute('role', 'dialog');
+        card.setAttribute('aria-label', 'Quick tour of TFBSpedia');
+        card.innerHTML =
+            '<p class="tour-step"></p><h3></h3><p class="tour-text"></p>' +
+            '<div class="tour-actions">' +
+            '<button type="button" class="tour-skip">Skip the tour</button>' +
+            '<button type="button" class="tour-btn tour-back">Back</button>' +
+            '<button type="button" class="tour-btn primary tour-next">Next</button></div>';
+        document.body.appendChild(shade);
+        document.body.appendChild(spot);
+        document.body.appendChild(card);
+
+        card.querySelector('.tour-skip').addEventListener('click', finish);
+        card.querySelector('.tour-back').addEventListener('click', function () { show(index - 1); });
+        card.querySelector('.tour-next').addEventListener('click', next);
+        document.addEventListener('keydown', onKey);
+        window.addEventListener('resize', place);
+        show(0);
+    }
+
+    window.TFBSpediaTour = { start: start };
+
+    window.addEventListener('load', function () {
+        /* On this page the top-bar link starts the tour in place. */
+        var link = document.getElementById('tfbs-tour-link');
+        if (link) link.addEventListener('click', function (event) { event.preventDefault(); start(); });
+
+        var asked = /[?&]tour=1\b/.test(window.location.search);
+        if (asked && window.history.replaceState) {
+            window.history.replaceState(null, '', window.location.pathname);
+        }
+        var declined = /[?&]tour=0\b/.test(window.location.search);   /* for screenshots and tests */
+        if (asked || (!seen() && !declined)) setTimeout(start, 400);
+    });
+})();
+</script>

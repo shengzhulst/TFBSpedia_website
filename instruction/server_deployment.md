@@ -1,7 +1,7 @@
 # Updating the live server
 
 How to bring https://tfbspedia.dcmb.med.umich.edu up to date with the changes
-made in December 2026 (guide Tasks 9-11). Everything here was run and tested on
+made in December 2026 (guide Tasks 9-12). Everything here was run and tested on
 a local copy of both databases; none of it has been run on the server yet.
 
 The steps are in order. The site can stay up until step 5.
@@ -23,6 +23,19 @@ git pull
 ```
 
 No new Python packages and no Django migrations.
+
+Task 12 (TF summary, BED upload, example files, home page overview, quick
+tour) needs nothing beyond this pull and the restart in step 5: its data files
+come with the code, in `staticfiles/documents/`:
+
+| File | Used for | Rebuild with |
+|---|---|---|
+| `tf_summary_human.json`, `tf_summary_mouse.json` | figures in the TF summary | `python instruction/make_tf_summaries.py` (after a new database; about 20 minutes for human) |
+| `tf_motifs.json` | JASPAR and HOCOMOCO sequence logos | `python instruction/make_tf_motifs.py` (needs internet; only for a new motif release) |
+| `database_overview.json` | experiment counts in the home page overview | edit by hand |
+| `examples/` | example upload files | edit by hand |
+
+If the site does not run from the repository folder, copy these files as well.
 
 ## 2. Update both databases
 
@@ -100,6 +113,10 @@ Open these in a browser:
 | "Download All Results" for `ESR1` in two tabs at once | both finish; a second click afterwards is instant |
 | `/api/v1/regions/?tf=ESR1` | links in the answer start with `https://tfbspedia.dcmb.med.umich.edu` |
 | `/about/` | new text, citation and contacts |
+| Search `CTCF`, human | a summary above the results: two motif logos, tiles and four charts; its "Binding regions" equals the number of results |
+| Search `ZNF146`, human | the summary carries a yellow note about repetitive elements |
+| Home page, File Upload, "Use this file" on the BED example, then Upload & Search | 3,154 results |
+| Home page in a private window | the quick tour starts by itself; "Quick tour" in the top bar starts it again |
 
 ## Settings you can change
 
@@ -126,6 +143,10 @@ rm -rf download_cache/*
 
 and restart gunicorn. Otherwise totals and files from the old data keep being
 served.
+
+Also rebuild the TF summaries (`python instruction/make_tf_summaries.py`) and
+the home page figures (`python instruction/make_database_stats.py`); both read
+the database and write files under `staticfiles/documents/`.
 
 ## Going back
 
