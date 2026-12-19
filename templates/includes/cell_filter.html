@@ -1,0 +1,87 @@
+{% comment %}
+Fills a cell line / tissue menu, offering only the ones the search terms have
+data in.  Used by the home page (text search and file upload) and by the
+search results page.
+
+    TFBSCells.load(select, hint, {species, query, tfbs_type, file, csrf, keep})
+
+`query` is what is in the search box; `file` an upload chosen in the file
+form (sent with `csrf`, the form's token).  The server answers with the whole
+list unless the terms are known TF names (views.get_all_cell_tissues).  `keep`
+is the value to leave selected if it is still on offer.  `hint` is an element
+that says how many are shown, and why.
+{% endcomment %}
+<script>
+window.TFBSCells = (function () {
+    var latest = new WeakMap();      /* select -> number of its newest request */
+    var counter = 0;
+
+    function fill(select, hint, data, keep, what) {
+        var wanted = keep != null ? keep : select.value;
+        select.innerHTML = '';
+        var all = document.createElement('option');
+        all.value = '';
+        all.textContent = data.filtered ? 'All available cell lines/tissues' : 'All cell lines/tissues';
+        select.appendChild(all);
+        var kept = false;
+        data.cell_tissues.forEach(function (label) {
+            var option = document.createElement('option');
+            option.value = label;
+            option.textContent = label;
+            if (label === wanted) { option.selected = true; kept = true; }
+            select.appendChild(option);
+        });
+        /* Sites whose source named no cell line: offered last, as "Unknown". */
+        if (data.unknown) {
+            var unknown = document.createElement('option');
+            unknown.value = data.unknown;
+            unknown.textContent = 'Unknown (cell line not recorded)';
+            if (data.unknown === wanted) { unknown.selected = true; kept = true; }
+            select.appendChild(unknown);
+        }
+
+        if (!hint) return;
+        var text = '';
+        if (data.filtered) {
+            var subject = data.tf_count > 1 ? 'these ' + data.tf_count + ' transcription factors' : what;
+            text = data.cell_tissues.length
+                ? 'Showing the ' + data.cell_tissues.length.toLocaleString('en-US') + ' of ' +
+                  data.total.toLocaleString('en-US') + ' cell lines/tissues with data for ' + subject + '.'
+                : (data.unknown
+                    ? 'For ' + subject + ' with this TFBS type the cell line was not recorded: choose Unknown.'
+                    : 'No data for ' + subject + ' with this TFBS type.');
+            if (data.unknown && data.cell_tissues.length) text += ' Unknown holds sites with no cell line recorded.';
+            if (wanted && !kept) text += ' ' + wanted + ' is not among them, so the choice was cleared.';
+        }
+        hint.textContent = text;
+    }
+
+    function load(select, hint, options) {
+        var ticket = ++counter;
+        latest.set(select, ticket);
+        var request;
+        if (options.file) {
+            var body = new FormData();
+            body.append('species', options.species);
+            body.append('tfbs_type', options.tfbs_type || 'all');
+            body.append('search_file', options.file);
+            body.append('csrfmiddlewaretoken', options.csrf || '');
+            request = fetch('/api/cell-tissues/', { method: 'POST', body: body, credentials: 'same-origin' });
+        } else {
+            request = fetch('/api/cell-tissues/?species=' + encodeURIComponent(options.species) +
+                            '&tfbs_type=' + encodeURIComponent(options.tfbs_type || 'all') +
+                            '&query=' + encodeURIComponent(options.query || ''));
+        }
+        return request
+            .then(function (response) { return response.json(); })
+            .then(function (data) {
+                /* An answer to an older keystroke must not overwrite a newer one. */
+                if (latest.get(select) !== ticket || !data.success) return;
+                fill(select, hint, data, options.keep, (options.query || '').trim());
+            })
+            .catch(function (error) { console.error('Error loading cell tissues:', error); });
+    }
+
+    return { load: load };
+})();
+</script>

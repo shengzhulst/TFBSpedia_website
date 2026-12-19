@@ -133,6 +133,7 @@
                             <option value="predicted" {% if tfbs_type == 'predicted' %}selected{% endif %}>Predicted TFBS (ATAC-seq, DNase-seq)</option>
                         </select>
                     </div>
+                    <div id="cell-line-hint" role="status" style="margin-top:6px; font-size:13px; color:#666;"></div>
                 </div>
             </form>
         </div>
@@ -197,6 +198,7 @@
     <script src="{% static 'js/jquery.dataTables.min.js' %}"></script>
     <script src="{% static 'js/dataTables.bootstrap5.min.js' %}"></script>
     
+    {% include "includes/cell_filter.html" %}
     {% if query %}
     <script>
         function toggleAdvancedSearch() {
@@ -207,37 +209,32 @@
             btn.innerHTML = (open ? '&#9654;' : '&#9660;') + ' Advanced Search Options';
         }
 
-        // Load cell tissue options for the search results page
-        function loadCellTissues() {
+        // The cell line menu lists only what the TF in the box has data in
+        // (includes/cell_filter.html).  `keep` is the cell line of this search.
+        function loadCellTissues(keep) {
             const speciesChecked = document.querySelector('input[name="species"]:checked');
-            const species = speciesChecked ? speciesChecked.value : 'human';
-            const select = document.getElementById('cell-line-select');
-            const currentValue = '{{ cell_line|escapejs }}';
-
-            fetch('/api/cell-tissues/?species=' + encodeURIComponent(species))
-                .then(response => response.json())
-                .then(data => {
-                    select.innerHTML = '<option value="">All cell lines/tissues</option>';
-                    if (data.success && data.cell_tissues) {
-                        data.cell_tissues.forEach(function(ct) {
-                            const option = document.createElement('option');
-                            option.value = ct;
-                            option.textContent = ct;
-                            if (ct === currentValue) option.selected = true;
-                            select.appendChild(option);
-                        });
-                    }
-                })
-                .catch(function(err) {
-                    console.error('Error loading cell tissues:', err);
+            return TFBSCells.load(
+                document.getElementById('cell-line-select'),
+                document.getElementById('cell-line-hint'),
+                {
+                    species: speciesChecked ? speciesChecked.value : 'human',
+                    query: document.getElementById('search-input').value,
+                    tfbs_type: document.getElementById('tfbs-type-select').value,
+                    keep: typeof keep === 'string' ? keep : undefined
                 });
         }
 
         document.addEventListener('DOMContentLoaded', function() {
-            loadCellTissues();
+            loadCellTissues('{{ cell_line|escapejs }}');
             document.querySelectorAll('input[name="species"]').forEach(function(radio) {
                 radio.addEventListener('change', loadCellTissues);
             });
+            let cellTimer;
+            document.getElementById('search-input').addEventListener('input', function () {
+                clearTimeout(cellTimer);
+                cellTimer = setTimeout(loadCellTissues, 350);
+            });
+            document.getElementById('tfbs-type-select').addEventListener('change', loadCellTissues);
             // Auto-open advanced panel if a filter is active
             {% if cell_line or tfbs_type != 'all' %}
             const panel = document.getElementById('advanced-search-panel');

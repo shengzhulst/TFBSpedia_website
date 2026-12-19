@@ -6,6 +6,7 @@ costs a dictionary lookup:
 
     staticfiles/documents/tf_summary_{species}.json   instruction/make_tf_summaries.py
     staticfiles/documents/tf_motifs.json              instruction/make_tf_motifs.py
+    staticfiles/documents/tf_cells_{species}.json     instruction/make_tf_summaries.py
 
 A missing file only means the corresponding part of the panel is left out.
 """
@@ -68,6 +69,29 @@ def motifs_for(tf_name):
         found['hocomoco'] = dict(entry['hocomoco'],
                                  release=data.get('hocomoco_release', 'HOCOMOCO'),
                                  url=HOCOMOCO_MOTIF_URL.format(id=entry['hocomoco']['id']))
+    return found
+
+
+# tf_cells_*.json marks each (TF, cell line) pair 1 = measured, 2 = predicted,
+# 3 = both; a TFBS type filter keeps the pairs carrying its bit.
+EVIDENCE_BIT = {'chip': 1, 'predicted': 2}
+
+
+def cells_for(species, tf_ids, tfbs_type='all'):
+    """
+    Labels of the cell lines and tissues in which any of the given TFs has
+    data of the given TFBS type, or None when the file is missing (the caller
+    then asks the database instead).
+    """
+    data = _load(f'tf_cells_{species}.json')
+    if not data:
+        return None
+    wanted = EVIDENCE_BIT.get(tfbs_type, 3)
+    found = set()
+    for tf_id in tf_ids:
+        for position, bits in data['tfs'].get(str(tf_id), ()):
+            if bits & wanted:
+                found.add(data['cells'][position])
     return found
 
 

@@ -16,6 +16,14 @@ and writes
     staticfiles/documents/tf_summary_{species}.json
 
 which the site reads (home/tf_summary.py).  Nothing is written to the database.
+
+It also writes
+
+    staticfiles/documents/tf_cells_{species}.json
+
+listing, for every TF, the cell lines and tissues it has data in and whether
+that data is measured (ChIP-seq), predicted, or both.  The search form uses it
+to offer only the cell lines a TF can actually be searched in.
 The extra copies of duplicated regions ("tfbs_duplicate_region") are left out,
 so the totals agree with what a search lists.
 
@@ -23,6 +31,7 @@ Re-run after loading new data:
 
     python instruction/make_tf_summaries.py            # both species
     python instruction/make_tf_summaries.py human       # just one
+    python instruction/make_tf_summaries.py --cells-only  # only tf_cells_*.json (a few minutes)
 
 Takes about 20 minutes for human and a minute for mouse.  The output
 only depends on the database, so a file built on one machine can be copied to
@@ -216,12 +225,56 @@ def build(species):
     conn.close()
 
 
+def build_cells(species):
+    """TF -> cell lines / tissues with data, for the search form's cell-line menu."""
+    started = time.time()
+    conn = psycopg2.connect(dbname=DB_NAMES[species], **DB_CONFIG)
+    conn.set_session(readonly=True, autocommit=True)
+    cur = conn.cursor()
+    cur.execute("SET work_mem = '1GB'")
+    cur.execute("SET max_parallel_workers_per_gather = 4")
+    print(f'[{species}] TF x cell line pairs ...', flush=True)
+
+    cur.execute('SELECT "cell_id", "cell_label" FROM "cell_dictionary"')
+    # UNKNOWN stays in: sites whose source named no cell line are searchable
+    # under it, and the menu offers it as "Unknown".
+    labels = {cell_id: label for cell_id, label in cur.fetchall()
+              if label and label != 'MULTIPLE'}
+    cells = sorted(set(labels.values()))
+    index = {label: i for i, label in enumerate(cells)}
+
+    # Evidence per (TF, cell line): 1 = measured, 2 = predicted, 3 = both.
+    cur.execute('''
+        SELECT "tf_id", "cell_id",
+               (bool_or("evidence" = 'b'))::int + 2 * (bool_or("evidence" = 'p'))::int
+        FROM "tf_evidence" GROUP BY "tf_id", "cell_id"''')
+    by_tf = {}
+    for tf_id, cell_id, bits in cur.fetchall():
+        if cell_id in labels:
+            per_tf = by_tf.setdefault(tf_id, {})
+            position = index[labels[cell_id]]
+            per_tf[position] = per_tf.get(position, 0) | bits
+
+    path = os.path.join(OUTPUT_DIR, f'tf_cells_{species}.json')
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump({'species': species, 'generated': date.today().isoformat(), 'cells': cells,
+                   'tfs': {str(tf_id): sorted(per_tf.items()) for tf_id, per_tf in by_tf.items()}},
+                  f, separators=(',', ':'))
+    print(f'[{species}] {len(by_tf)} TFs, {sum(len(v) for v in by_tf.values())} TF x cell pairs '
+          f'written to {path} in {(time.time() - started) / 60:.1f} min')
+    conn.close()
+
+
 def main():
-    wanted = sys.argv[1:] or ['mouse', 'human']
+    arguments = sys.argv[1:]
+    cells_only = '--cells-only' in arguments
+    wanted = [a for a in arguments if not a.startswith('--')] or ['mouse', 'human']
     for species in wanted:
         if species not in DB_NAMES:
             sys.exit(f'unknown species {species!r}; use human or mouse')
-        build(species)
+        if not cells_only:
+            build(species)
+        build_cells(species)
 
 
 if __name__ == '__main__':

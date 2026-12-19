@@ -30,6 +30,7 @@ outside this repository.
 | `instruction/` | SQL scripts the databases need, the database checker, the load script, the deployment guide |
 | `staticfiles/documents/database_stats_*.json` | pre-computed home page and About page figures |
 | `staticfiles/documents/tf_summary_*.json` | pre-computed per-TF figures (`instruction/make_tf_summaries.py`) |
+| `staticfiles/documents/tf_cells_*.json` | TF -> cell lines with data, and whether measured or predicted (`make_tf_summaries.py`; `--cells-only` rebuilds just these) |
 | `staticfiles/documents/tf_motifs.json` | JASPAR and HOCOMOCO count matrices (`instruction/make_tf_motifs.py`) |
 | `staticfiles/documents/database_overview.json` | experiment counts for the home page overview; hand-edited, taken from the preprint figure |
 | `staticfiles/documents/examples/` | example upload files, served by `download_example` |
@@ -108,6 +109,17 @@ script in `instruction/`:
   to 18 s (CTCF), so `make_tf_summaries.py` counts all of them once. The file
   leaves duplicate regions out, so "Binding regions" equals the search total.
   The owner asked for this to be solved in code, without new database objects.
+- **The cell line menu is filtered from a file** (`tf_cells_*.json`, read by
+  `tf_summary.cells_for`), not a query: the query takes 1.5-5 s, too slow to
+  run as someone types. `get_all_cell_tissues` falls back to the query if the
+  file is missing. It returns the full list when the box holds a region or a
+  name that is not (yet) a TF. Sites whose source named no cell line sit
+  under the UNKNOWN cell; the menu offers it last, as "Unknown", when the TF
+  has such sites (the owner asked for this). For some TFs it is the only
+  choice for ChIP-seq (FOXP3).
+- **Confident score runs 2-8 (human) and 2-4 (mouse)**, never 0: every site
+  has at least one source and one technique. The detail page's marker is
+  placed on that range.
 - **Logos are drawn in the page from count matrices**, so no page view depends
   on jaspar.elixir.no or hocomoco13.autosome.org being reachable.
 - **Locations are checked against the `chromosome` enum** before querying
@@ -138,3 +150,4 @@ script in `instruction/`:
 | 2026-12-09 | 11 | About page rewritten (shorter text, source and assay tables, bioRxiv citation, contacts). `instruction/server_deployment.md` and this file added. Load script runs all SQL scripts and empties the cache. |
 | 2026-12-09 | 12 | TF summary above TF searches (motif logos, tiles, charts) and a note for 17 repeat-rich TFs (human). BED upload and example files. chrX/chrY searches. Home page overview panel replacing the source and assay charts. Quick tour. |
 | 2026-12-09 | 13 | Charts redesigned on one shared library (`includes/charts.html`): larger type, one colour per chart by subject (cell lines blue, TFs orange, chromosomes aqua, context violet, scores violet/yellow), grow-in animation, click a bar to select it and read its exact value. Subtitles, "Show table" links, tile notes and the "Counted" dates removed. TF summary laid out in two rows of two. |
+| 2026-12-19 | 14 | Confident score range corrected to 2-8 / 2-4 (About, score page, detail page marker). Cell line menus on the home page (text and file upload) and results page list only cell lines with data for the TF(s) being searched (`includes/cell_filter.html`, `tf_cells_*.json`). |

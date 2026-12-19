@@ -173,7 +173,7 @@
             <div class="row mb-2">
                 <div class="col-md-12">
                     <div class="score-label">
-                        Confident Score (max: {% if request.GET.species == 'mouse' %}4{% else %}8{% endif %})
+                        Confident Score (range: 2&ndash;{% if request.GET.species == 'mouse' %}4{% else %}8{% endif %})
                         <a href="{% url 'evaluation_metrics' %}" class="btn btn-sm btn-outline-secondary ms-2" target="_blank">
                             Learn more about scores
                         </a>
@@ -181,7 +181,7 @@
                     <div class="position-relative">
                         <div class="score-bar" id="confident-score-bar"></div>
                         {% if confident_score %}
-                        <div class="score-marker" style="left: calc({{ confident_score.0.0|default:0 }} * {% if request.GET.species == 'mouse' %}25{% else %}12.5{% endif %}%);">▼</div>
+                        <div class="score-marker" style="left: clamp(0%, calc(({{ confident_score.0.0|default:2 }} - 2) * {% if request.GET.species == 'mouse' %}50{% else %}16.6667{% endif %}%), 100%);">▼</div>
                         {% endif %}
                         <div class="score-value text-center mt-1">
                             {% if confident_score %}

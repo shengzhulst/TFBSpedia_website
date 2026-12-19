@@ -1,7 +1,7 @@
 # Updating the live server
 
 How to bring https://tfbspedia.dcmb.med.umich.edu up to date with the changes
-made in December 2026 (guide Tasks 9-12). Everything here was run and tested on
+made in December 2026 (guide Tasks 9-14). Everything here was run and tested on
 a local copy of both databases; none of it has been run on the server yet.
 
 The steps are in order. The site can stay up until step 5.
@@ -30,6 +30,7 @@ come with the code, in `staticfiles/documents/`:
 
 | File | Used for | Rebuild with |
 |---|---|---|
+| `tf_cells_human.json`, `tf_cells_mouse.json` | which cell lines each TF has data in, for the cell line menu | `python instruction/make_tf_summaries.py --cells-only` (after a new database; under a minute) |
 | `tf_summary_human.json`, `tf_summary_mouse.json` | figures in the TF summary | `python instruction/make_tf_summaries.py` (after a new database; about 20 minutes for human) |
 | `tf_motifs.json` | JASPAR and HOCOMOCO sequence logos | `python instruction/make_tf_motifs.py` (needs internet; only for a new motif release) |
 | `database_overview.json` | experiment counts in the home page overview | edit by hand |
@@ -116,6 +117,8 @@ Open these in a browser:
 | Search `CTCF`, human | a summary above the results: two motif logos, tiles and four charts; its "Binding regions" equals the number of results |
 | Search `ZNF146`, human | the summary carries a yellow note about repetitive elements |
 | Home page, File Upload, "Use this file" on the BED example, then Upload & Search | 3,154 results |
+| Home page: type `FOXP3`, open Advanced Search Options | the cell line menu lists 14 cell lines, with a line saying so; clear the box and it lists all 1,088 |
+| `/about/` and any region's detail page | confident score range reads 2-8 (human), 2-4 (mouse) |
 | Home page in a private window | the quick tour starts by itself; "Quick tour" in the top bar starts it again |
 
 ## Settings you can change

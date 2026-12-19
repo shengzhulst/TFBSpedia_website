@@ -1870,27 +1870,17 @@ def get_all_tf_names(request):
 
 # Placeholder cell labels, which name no actual sample.
 PLACEHOLDER_CELL_LABELS = ('UNKNOWN', 'MULTIPLE')
+UNKNOWN_CELL_LABEL = 'UNKNOWN'
 
 # Module-level cache: species -> [cell label, ...]
 _cell_tissue_cache = {}
 
 
-def get_all_cell_tissues(request):
-    """
-    Return the cell lines and tissues that can actually be searched.
-
-    Sourced from cell_dictionary rather than the legacy cell_tissue column,
-    because the cell-line filter resolves names through that dictionary.  The
-    legacy column carries labels the dictionary never had (mouse "ES" against
-    its "EMBRYONIC STEM CELLS", for one), and offering those would put options
-    in the menu that can only ever return nothing.
-    """
-    species = 'mouse' if request.GET.get('species') == 'mouse' else 'human'
-
+def _searchable_cell_tissues(species):
+    """Every cell line and tissue the cell-line filter can resolve, sorted."""
     if species not in _cell_tissue_cache:
-        db_alias = species
         placeholders = ','.join(['%s'] * len(PLACEHOLDER_CELL_LABELS))
-        with connections[db_alias].cursor() as cursor:
+        with connections[species].cursor() as cursor:
             cursor.execute(f"""
                 SELECT DISTINCT "cell_label"
                 FROM "cell_dictionary"
@@ -1899,10 +1889,79 @@ def get_all_cell_tissues(request):
                 ORDER BY "cell_label"
             """, list(PLACEHOLDER_CELL_LABELS))
             _cell_tissue_cache[species] = [row[0] for row in cursor.fetchall()]
+    return _cell_tissue_cache[species]
+
+
+def _cells_with_tf_data(species, tf_ids, tfbs_type):
+    """
+    Labels of the cell lines and tissues in which any of the TFs has data.
+    Read from the pre-built tf_cells file; the database is only asked when that
+    file is missing, which takes seconds rather than microseconds.
+    """
+    found = tf_summary.cells_for(species, tf_ids, tfbs_type)
+    if found is not None:
+        return found
+    evidence = EVIDENCE_FOR_TFBS_TYPE.get(tfbs_type)
+    evidence_sql = ' AND e."evidence" = %s' if evidence else ''
+    return set(_cached_query(species, f"""
+        SELECT COALESCE(array_agg(c."cell_label"), '{{}}') FROM "cell_dictionary" c
+        WHERE EXISTS (SELECT 1 FROM "tf_evidence" e
+                      WHERE e."cell_id" = c."cell_id" AND e."tf_id" = ANY(%s){evidence_sql})
+    """, [list(tf_ids)] + ([evidence] if evidence else []))[0])
+
+
+def get_all_cell_tissues(request):
+    """
+    The cell lines and tissues to offer in the cell-line menu.
+
+    With no search term this is every one that can be searched.  Sourced from
+    cell_dictionary rather than the legacy cell_tissue column, because the
+    cell-line filter resolves names through that dictionary.
+
+    With TF names -- `query` for one, or an uploaded `search_file` for several
+    -- only the cell lines in which at least one of those TFs has data are
+    returned (of the chosen `tfbs_type`, if any), so the menu never offers a
+    choice that can only return nothing.  The full list comes back, with
+    "filtered": false, when the terms include a genomic region (a region can
+    lie in any cell line) or when no name is a known TF (someone still typing).
+    """
+    source = request.POST if request.method == 'POST' else request.GET
+    species = 'mouse' if source.get('species') == 'mouse' else 'human'
+    tfbs_type = source.get('tfbs_type', '') or 'all'
+    everything = _searchable_cell_tissues(species)
+
+    terms = []
+    if source.get('query', '').strip():
+        terms = [source['query'].strip()]
+    elif request.method == 'POST' and 'search_file' in request.FILES:
+        upload = request.FILES['search_file']
+        if upload.size <= 10 * 1024 * 1024:
+            try:
+                terms = parse_batch_file(upload.read().decode('utf-8'))[:1000]
+            except UnicodeDecodeError:
+                terms = []
+
+    # Sites whose source named no cell line sit under UNKNOWN.  The menu offers
+    # that too, as "Unknown", whenever the terms have such sites.
+    cells, filtered, tf_count, unknown = everything, False, 0, True
+    if terms and not any(is_genomic_location(term) for term in terms):
+        try:
+            tf_ids = _resolve_tf_ids(species, terms)
+            if tf_ids:
+                available = _cells_with_tf_data(species, tf_ids, tfbs_type)
+                cells = [label for label in everything if label in available]
+                unknown = UNKNOWN_CELL_LABEL in available
+                filtered, tf_count = True, len(terms)
+        except Exception as exc:        # fall back to the full list
+            print(f'[cell tissues] {exc}')
 
     return JsonResponse({
         'success': True,
-        'cell_tissues': _cell_tissue_cache[species],
+        'cell_tissues': cells,
+        'filtered': filtered,
+        'unknown': UNKNOWN_CELL_LABEL if unknown else '',
+        'total': len(everything),
+        'tf_count': tf_count,
     })
 
 # ---------------------------------------------------------------------------

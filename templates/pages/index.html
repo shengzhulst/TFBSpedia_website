@@ -135,6 +135,8 @@
         #file-search-button:hover {
             background-color: #45a049;
         }
+        .cell-line-hint { margin-top: 6px; font-size: 13px; color: #666666; text-align: left; }
+        .cell-line-hint:empty { display: none; }
         .example-files { margin-top: 10px; }
         .example-files ul { margin: 4px 0 0; padding-left: 18px; }
         .example-files li { margin: 3px 0; }
@@ -345,6 +347,7 @@
                                     <option value="predicted">Predicted TFBS (ATAC-seq, DNase-seq)</option>
                                 </select>
                             </div>
+                            <div id="cell-line-hint" class="cell-line-hint" role="status"></div>
                         </div>
                         <button type="submit" id="search-button">Search</button>
                     </form>
@@ -409,6 +412,7 @@
                                     <option value="predicted">Predicted TFBS (ATAC-seq, DNase-seq)</option>
                                 </select>
                             </div>
+                            <div id="batch-cell-line-hint" class="cell-line-hint" role="status"></div>
                         </div>
                         <button type="submit" id="file-search-button">Upload & Search</button>
                     </form>
@@ -449,6 +453,7 @@
         <p>© 2026 TFBSpedia - A Database for Transcription Factor Binding Sites</p>
     </footer>
 
+    {% include "includes/cell_filter.html" %}
     <!-- Bootstrap JS -->
     <script src="{% static 'js/bootstrap.bundle.min.js' %}"></script>
     <script>
@@ -486,6 +491,7 @@
                             document.getElementById('file-input').files = transfer.files;
                             status.textContent = button.dataset.name +
                                 ' is loaded. Press "Upload & Search" to run it.';
+                            loadBatchCellTissues();
                         })
                         .catch(function () {
                             status.textContent = 'Could not load the example here. ' +
@@ -510,6 +516,17 @@
             document.querySelectorAll('#file-upload-section input[name="species"]').forEach(function(radio) {
                 radio.addEventListener('change', loadBatchCellTissues);
             });
+
+            // ...and when what is being searched changes: the text in the box,
+            // the file chosen, or the TFBS type.
+            let cellTimer;
+            document.getElementById('search-input').addEventListener('input', function () {
+                clearTimeout(cellTimer);
+                cellTimer = setTimeout(loadCellTissues, 350);
+            });
+            document.getElementById('tfbs-type-select').addEventListener('change', loadCellTissues);
+            document.getElementById('file-input').addEventListener('change', loadBatchCellTissues);
+            document.getElementById('batch-tfbs-type-select').addEventListener('change', loadBatchCellTissues);
         });
 
         function toggleAdvancedSearch(section) {
@@ -528,56 +545,35 @@
             }
         }
 
+        // Cell line menus list only what the typed TF (or the TFs in the
+        // chosen file) has data in; see includes/cell_filter.html.
         function loadCellTissues() {
             const speciesInput = document.querySelector('#text-search-section input[name="species"]:checked');
-            const species = speciesInput ? speciesInput.value : 'human';
-            const select = document.getElementById('cell-line-select');
-            const previousValue = select.value;
-
-            fetch('/api/cell-tissues/?species=' + encodeURIComponent(species))
-                .then(response => response.json())
-                .then(data => {
-                    select.innerHTML = '<option value="">All cell lines/tissues</option>';
-                    if (data.success && data.cell_tissues) {
-                        data.cell_tissues.forEach(function(ct) {
-                            const option = document.createElement('option');
-                            option.value = ct;
-                            option.textContent = ct;
-                            if (ct === previousValue) option.selected = true;
-                            select.appendChild(option);
-                        });
-                    }
-                })
-                .catch(function(err) {
-                    console.error('Error loading cell tissues:', err);
+            return TFBSCells.load(
+                document.getElementById('cell-line-select'),
+                document.getElementById('cell-line-hint'),
+                {
+                    species: speciesInput ? speciesInput.value : 'human',
+                    query: document.getElementById('search-input').value,
+                    tfbs_type: document.getElementById('tfbs-type-select').value
                 });
         }
 
         function loadBatchCellTissues() {
             const speciesInput = document.querySelector('#file-upload-section input[name="species"]:checked');
-            const species = speciesInput ? speciesInput.value : 'human';
-            const select = document.getElementById('batch-cell-line-select');
-            const previousValue = select.value;
-
-            fetch('/api/cell-tissues/?species=' + encodeURIComponent(species))
-                .then(response => response.json())
-                .then(data => {
-                    select.innerHTML = '<option value="">All cell lines/tissues</option>';
-                    if (data.success && data.cell_tissues) {
-                        data.cell_tissues.forEach(function(ct) {
-                            const option = document.createElement('option');
-                            option.value = ct;
-                            option.textContent = ct;
-                            if (ct === previousValue) option.selected = true;
-                            select.appendChild(option);
-                        });
-                    }
-                })
-                .catch(function(err) {
-                    console.error('Error loading cell tissues:', err);
+            const form = document.getElementById('file-upload-form');
+            const files = document.getElementById('file-input').files;
+            return TFBSCells.load(
+                document.getElementById('batch-cell-line-select'),
+                document.getElementById('batch-cell-line-hint'),
+                {
+                    species: speciesInput ? speciesInput.value : 'human',
+                    tfbs_type: document.getElementById('batch-tfbs-type-select').value,
+                    file: files && files.length ? files[0] : null,
+                    csrf: form.querySelector('input[name="csrfmiddlewaretoken"]').value
                 });
         }
-        
+
         // Autocomplete functionality
         let autocompleteTimeout;
         let selectedIndex = -1;
@@ -721,6 +717,7 @@
         function selectSuggestion(suggestion) {
             const searchInput = document.getElementById('search-input');
             searchInput.value = suggestion;
+            loadCellTissues();
             hideDropdown();
             searchInput.focus();
         }
